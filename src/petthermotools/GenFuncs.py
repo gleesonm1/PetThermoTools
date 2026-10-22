@@ -1,3 +1,4 @@
+import contextlib
 import numpy as np
 import pandas as pd
 import copy
@@ -6,18 +7,85 @@ import psutil
 import multiprocessing
 import os
 import re
+import sys
 import platform
 import subprocess
-# from petthermotools.Barom import *
-# from petthermotools.Liq import *
-# from petthermotools.Crystallise import *
-# from petthermotools.MELTS import *
 from petthermotools.Compositions import *
-from petthermotools.core_config import MAX_WORKERS
-# try:
-#     from petthermotools.Holland import *
-# except:
-#     pass
+from petthermotools.core_config import MAX_WORKERS, get_performance_core_count
+from scipy.optimize import nnls
+
+
+@contextlib.contextmanager
+def _quiet_engine_output():
+    """Redirect fd 1/2 (stdout/stderr) to the null device for the duration of the block.
+
+    The alphaMELTS C engine writes its progress text to stderr (fd 2) as many small, unbuffered
+    writes -- about 400 KB for one small run. Where that lands determines the cost: in a real
+    Jupyter/VS Code kernel every worker's fd 2 funnels through one shared pipe, measured ~40%
+    slower than letting it go to the null device instead (see MAINTENANCE_NOTES.md). Used by the
+    worker functions behind `multi_path`, `equilibrate_multi`, `findLiq_multi`, `findCO2_multi`,
+    `mineral_cosaturation` and the melting calculations, each via their own `quiet_engine` kwarg.
+
+    Restores the original descriptors in a `finally`, including on an exception, so a worker's own
+    traceback (printed via fd 2 by the normal Python/multiprocessing machinery) is never silently
+    lost -- only the engine's own writes, made *inside* this block, are discarded.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved = {fd: os.dup(fd) for fd in (1, 2)}
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+        yield
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        for fd, dup in saved.items():
+            os.dup2(dup, fd)
+            os.close(dup)
+        os.close(devnull)
+
+
+_quiet_redirect_done = False   # see _permanently_quiet_engine_output below; one flag per
+                                # WORKER PROCESS (spawn gives each worker a fresh copy of this
+                                # module, so this starts False in every worker and is only ever
+                                # flipped once per process).
+
+
+def _permanently_quiet_engine_output():
+    """One-way fd 1/2 -> devnull redirect that is never restored, applied at most once per
+    worker process. NOT the same thing as the `_quiet_engine_output()` context manager above, and
+    deliberately not built on it -- that one is a `with`-block that restores the real fd 1/2 on
+    exit, which is provably too narrow for the alphaMELTS engine: it buffers its own stdout/stderr
+    output internally (confirmed by direct test, originally for findLiq_multi -- wrapping one
+    findLiq_MELTS call in `with _quiet_engine_output():` let every byte of "alphaMELTS for Python
+    version..."/"...Checking saturation state..."/"Convergence error..." chatter through anyway,
+    landing AFTER the block had already restored the real fd 2, because the flush happens at
+    process exit, not during the call) and the same delayed-flush mechanism is what let "Caught
+    SIGTERM: a termination request was sent to the program" through on every timeout-kill. A
+    redirect that is simply never undone catches the flush no matter when it happens, confirmed
+    against a real SIGTERM kill mid-calculation (5/5 trials, zero leaked bytes).
+
+    ONLY safe to call from inside a genuinely short-lived multiprocessing worker (one spawned via
+    `Process(target=...)`, used for exactly one task or a small, bounded group, then retired) --
+    NEVER from a long-lived process such as the caller's own main/notebook-kernel process, since
+    there is nothing to later "restore" it and every subsequent print/output in that process would
+    be silently lost for the rest of the session. Confirm the calling function's own signature is
+    `(q, index, ...)`/`(q, i, ...)` (a worker target, not a top-level public function the user calls
+    directly) before using this.
+    """
+    global _quiet_redirect_done
+    if _quiet_redirect_done:
+        return
+    sys.stdout.flush()
+    sys.stderr.flush()
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, 1)
+    os.dup2(devnull, 2)
+    os.close(devnull)
+    _quiet_redirect_done = True
+
 
 Names = {'liquid1': '_Liq',
         'olivine1': '_Ol',
@@ -105,6 +173,219 @@ molar_masses = {
     "Na2O_Liq": 61.979,
     "K2O_Liq": 94.196
 }
+
+OXIDE_MW = {
+    "SiO2": 60.084,
+    "TiO2": 79.866,
+    "Al2O3": 101.961,
+    "Fe2O3": 159.69,
+    "Cr2O3": 151.990,
+    "FeO": 71.844,
+    "MnO": 70.937,
+    "MgO": 40.304,
+    "CaO": 56.077,
+    "Na2O": 61.979,
+    "K2O": 94.200,
+    "P2O5": 141.945,
+    "H2O": 18.015,
+    "CO2": 44.010,
+}
+
+OXIDE_N = {
+    "SiO2": 2,
+    "TiO2": 2,
+    "Al2O3": 3,
+    "Fe2O3": 3,
+    "Cr2O3": 3,
+    "FeO": 1,
+    "MnO": 1,
+    "MgO": 1,
+    "CaO": 1,
+    "Na2O": 1,
+    "K2O": 1,
+    "P2O5": 5,
+    "H2O": 1,
+    "CO2": 2,
+}
+
+CATION_MW = {
+    "SiO2": 28.086,  # Si
+    "TiO2": 47.868,  # Ti
+    "Al2O3": 26.982,  # Al
+    "Fe2O3": 55.845,  # Fe
+    "Cr2O3": 51.996,  # Cr
+    "FeO": 55.845,  # Fe
+    "MnO": 54.938,  # Mn
+    "MgO": 24.305,  # Mg
+    "CaO": 40.078,  # Ca
+    "Na2O": 22.990,  # Na
+    "K2O": 39.098,  # K
+    "P2O5": 30.974,  # P
+    "H2O": 1.008,  # H
+    "CO2": 12.011,  # C
+}
+
+CATION_N = {
+    "SiO2": 1,
+    "TiO2": 1,
+    "Al2O3": 2,
+    "Fe2O3": 2,
+    "Cr2O3": 2,
+    "FeO": 1,
+    "MnO": 1,
+    "MgO": 1,
+    "CaO": 1,
+    "Na2O": 2,
+    "K2O": 2,
+    "P2O5": 2,
+    "H2O": 2,
+    "CO2": 1,
+}
+
+
+def calculate_retained_masses(
+    results: dict, residual: list[str] = ["liquid"]
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Calculates retained mass (g) and retention fraction (%) for each phase
+
+    between step t and step t+1.
+
+    Parameters
+    ----------
+    results : dict
+        Contains 'mass_g' DataFrame and individual phase composition DataFrames.
+    residual : list of str, default ['liquid']
+        Phases to consider 100% retained (fixed). Can contain any combination of:
+        'liquid', 'fluid', and/or 'solid'.
+    """
+    mass_df = results["mass_g"].copy()
+    mass_df = mass_df.loc[:,~mass_df.columns.str.contains('_cumsum')]
+    phase_dict = results.copy()
+
+    retained_mass_df = pd.DataFrame(
+        0.0, index=mass_df.index[:-1], columns=mass_df.columns
+    )
+    retention_fraction_df = pd.DataFrame(
+        0.0, index=mass_df.index[:-1], columns=mass_df.columns
+    )
+
+    def clean_phase_comp(phase_name: str, step: int) -> np.ndarray:
+        """Extracts compositional vector excluding non-total Fe species dynamically."""
+        df = phase_dict[phase_name]
+        # Regex matches FeO, Fe2O3, or Fe3/Fet variations, leaving FeOt intact
+        exclude_pattern = r"^(FeO|Fe2O3)(_|\b)|^Fe3.*Fet"
+        cols_to_use = [
+            c
+            for c in df.columns
+            if not re.search(exclude_pattern, c, re.IGNORECASE)
+        ]
+        return df.loc[step, cols_to_use].fillna(0.0).values / 100.0
+
+    def is_fixed_phase(phase_name: str) -> bool:
+        """Determines if a phase should be 100% retained based on the residual list."""
+        name_lower = phase_name.lower()
+        if "liquid" in residual and name_lower.startswith("liquid"):
+            return True
+        if "fluid" in residual and name_lower.startswith("fluid"):
+            return True
+        if "solid" in residual and not (
+            name_lower.startswith("liquid") or name_lower.startswith("fluid")
+        ):
+            return True
+        return False
+
+    for t in range(len(mass_df) - 1):
+        # 1. Identify active phases at step t
+        active_phases = [
+            p
+            for p in mass_df.columns
+            if p in phase_dict and mass_df.loc[t, p] > 0
+        ]
+
+        if not active_phases:
+            continue
+
+        # Separate phases into fixed (100% retained) vs variable (solved by NNLS)
+        fixed_phases = [p for p in active_phases if is_fixed_phase(p)]
+        variable_phases = [p for p in active_phases if not is_fixed_phase(p)]
+
+        # 2. Calculate total oxide mass target at step t+1 (C_next)
+        active_next_phases = [
+            p
+            for p in mass_df.columns
+            if p in phase_dict and mass_df.loc[t + 1, p] > 0
+        ]
+
+        if not active_next_phases:
+            continue
+
+        # Get number of oxide columns from the first phase
+        sample_phase = clean_phase_comp(active_phases[0], t)
+        num_oxides = len(sample_phase)
+
+        C_next = np.zeros(num_oxides)
+        for p in active_next_phases:
+            p_mass = mass_df.loc[t + 1, p]
+            p_comp = clean_phase_comp(p, t + 1)
+            C_next += p_mass * p_comp
+
+        # 3. Process Fixed Phases (Retain 100% mass at step t)
+        C_fixed = np.zeros(num_oxides)
+        for p in fixed_phases:
+            orig_mass = mass_df.loc[t, p]
+            p_comp = clean_phase_comp(p, t)
+
+            # Store 100% retention directly
+            retained_mass_df.loc[t, p] = orig_mass
+            retention_fraction_df.loc[t, p] = 100.0
+
+            # Accumulate oxide mass contribution from fixed phases
+            C_fixed += orig_mass * p_comp
+
+        # 4. If no variable phases need solving, proceed to next step
+        if not variable_phases:
+            continue
+
+        # 5. Build Composition Matrix A_var for variable phases
+        A_var_list = []
+        for p in variable_phases:
+            comp_row = clean_phase_comp(p, t)
+            A_var_list.append(comp_row)
+
+        A_var = np.array(A_var_list).T  # Shape: (num_oxides, num_variable_phases)
+
+        # 6. Adjust target vector: C_target = C_next - C_fixed
+        C_target = C_next - C_fixed
+        C_target = np.maximum(
+            0.0, C_target
+        )  # Enforce non-negative target mass
+
+        # Clean NaNs / Infs
+        A_var = np.nan_to_num(A_var, nan=0.0, posinf=0.0, neginf=0.0)
+        C_target = np.nan_to_num(C_target, nan=0.0, posinf=0.0, neginf=0.0)
+
+        # Filter inactive oxide rows
+        valid_rows = (np.abs(A_var).sum(axis=1) > 0) | (C_target > 0)
+        A_var_clean = A_var[valid_rows]
+        C_target_clean = C_target[valid_rows]
+
+        if A_var_clean.size == 0 or np.all(C_target_clean == 0):
+            continue
+
+        # 7. Solve NNLS for variable phases
+        retained_masses, _ = nnls(A_var_clean, C_target_clean)
+
+        # 8. Store results for variable phases
+        for idx, p in enumerate(variable_phases):
+            r_mass = retained_masses[idx]
+            orig_mass = mass_df.loc[t, p]
+
+            retained_mass_df.loc[t, p] = r_mass
+            retention_fraction_df.loc[t, p] = (
+                (r_mass / orig_mass) * 100.0 if orig_mass > 0 else 0.0
+            )
+
+    return retained_mass_df, retention_fraction_df
 
 # Number of cations per oxide
 cation_numbers = {
@@ -402,8 +683,143 @@ def rename_keys_with_prefix(d, mapping):
         new_dict[new_key] = v
     return new_dict
 
-# Create a global flag to ensure we only setup once per session
 _JULIA_INITIALIZED = False
+_JULIA_MAIN_READY = False
+_JULIA_WORKERS_READY = False
+
+def _ensure_julia_main_ready():
+    """
+    Lightweight bootstrap: activates the Julia project on the MAIN embedded
+    session and loads MAGEMinCalc there, but does NOT start any `Distributed`
+    worker processes. This is all that `equilibrate`/`equilibrate_multi` and
+    `findLiq_julia` (via `findLiq_multi`) actually need -- both call
+    `jl.MAGEMinCalc.<...>` directly on the main session and get their own
+    speed-up from MAGEMin_C's internal threading inside a single
+    `multi_point_minimization` call (see `_ensure_julia_ready`'s
+    `PYTHON_JULIACALL_THREADS` comment), not from `Distributed`/`addprocs`.
+
+    Previously, these two call paths only worked if the user had already
+    called `activate_petthermotools_env()` (-> `_ensure_julia_workers()`)
+    first -- the only place that loaded MAGEMinCalc onto Main at all --
+    which also unconditionally paid the `addprocs(cores, ...)` start-up cost
+    (booting `cores` full separate Julia processes) even though neither call
+    path uses those workers. Splitting this out means `equilibrate_multi`/
+    `findLiq_multi`'s MAGEMin branches can self-initialise on first use.
+
+    `_ensure_julia_workers()` (below) still does everything this does PLUS
+    the `Distributed` worker pool, for `multi_path_julia`/`barometry`-style
+    calls that genuinely parallelise across per-row `pmap` tasks -- call that
+    (or `activate_petthermotools_env()`) instead when you need those workers.
+    """
+    global _JULIA_MAIN_READY
+
+    if not _JULIA_MAIN_READY:
+        _ensure_julia_ready()
+
+        from juliacall import Main as jl
+
+        env_dir = Path.home() / ".petthermotools_julia_env"
+        jl_env_path = env_dir.as_posix()
+
+        jl.seval(f"""
+            using Pkg
+            Pkg.activate("{jl_env_path}")
+            using MAGEMinCalc
+            if pkgversion(MAGEMinCalc) != v"0.6.4"
+                error("Incorrect version! Expected v0.6.4. Please run ptt.update_MAGEMinCalc()")
+            end
+        """)
+
+        _JULIA_MAIN_READY = True
+
+def _ensure_julia_workers():
+    """
+    The master function that actually boots the environment and workers.
+    It checks the flag so it only ever executes once per session.
+    """
+    global _JULIA_WORKERS_READY
+
+    if not _JULIA_WORKERS_READY:
+        print("Initializing MAGEMin environment and workers...")
+        _ensure_julia_main_ready()  # Main session + MAGEMinCalc, idempotent
+
+        import sys
+        from juliacall import Main as jl
+
+        env_dir = Path.home() / ".petthermotools_julia_env"
+        jl_env_path = env_dir.as_posix()
+
+        # Format Python path safely for Julia strings (prevents Windows crash)
+        py_exe = sys.executable.replace('\\', '\\\\')
+        cores = memory_limit(cores=get_performance_core_count())
+
+        # 2. Boot Workers with STRICT environment mapping
+        # This guarantees workers know exactly which Python to use for PythonCall
+        jl.seval(f"""
+            using Distributed
+            if nworkers() <= 1
+                addprocs(
+                    {cores},
+                    exeflags=["--project={jl_env_path}"],
+                    env=Dict(
+                        "JULIA_PYTHONCALL_EXE" => "{py_exe}",
+                        "JULIA_CONDAPKG_BACKEND" => "Null",
+                        "JULIA_PROJECT" => "{jl_env_path}"
+                    )
+                )
+            end
+        """)
+
+        # 3. Force environment activation on all workers
+        jl.seval("@everywhere import Pkg")
+        jl.seval(f'@everywhere Pkg.activate("{jl_env_path}")')
+
+        # 4. Load the packages
+        # jl.seval("@everywhere using PythonCall")
+        jl.seval("@everywhere using MAGEMinCalc")
+        print("Julia Environment and Workers Ready.")
+        _JULIA_WORKERS_READY = True
+
+def activate_petthermotools_env():
+    """
+    Public API: Smart Activator. Boots the main Julia session AND the
+    Distributed worker pool (for multi_path_julia/barometry-style calls).
+
+    No longer required before equilibrate/equilibrate_multi or a MAGEMin
+    findLiq_multi call -- both self-initialise the lightweight main-session
+    path on first use (see _ensure_julia_main_ready's docstring). Still
+    useful/necessary before path()/crystallisation/barometry-style calls
+    that use the Distributed pool this also boots.
+
+    Pre-loads Mac/Linux. Defers Windows to protect MELTS multiprocessing.
+
+    Note: the Julia environment this activates (`~/.petthermotools_julia_env`) is a
+    single, shared location used by every Python environment (conda envs, venvs, ...)
+    on this machine -- not one per environment. See `install_MAGEMinCalc`'s docstring
+    for the full explanation.
+    """
+    # Environment variables that must be set before juliacall's first
+    # import (JULIA_PYTHONCALL_EXE, JULIA_CONDAPKG_BACKEND,
+    # PYTHON_JULIACALL_THREADS) are all set inside _ensure_julia_ready()
+    # itself now, so every entry point gets them, not just this one.
+    _ensure_julia_workers()  # calls _ensure_julia_ready() first, internally
+    # else:
+    #     print("Windows detected: Environment pre-activation is bypassed to prevent process deadlocks.")
+    #     print("MAGEMin workers will automatically load when you run your first calculation.")
+
+def cleanup_julia_workers():
+    """
+    Public API: Manual shutdown for Windows users.
+    Run this before a MELTS calculation if MAGEMin was previously run.
+    """
+    global _JULIA_WORKERS_READY
+    if platform.system() == "Windows":
+        if _JULIA_WORKERS_READY:
+            from juliacall import Main as jl
+            print("Shutting down background MAGEMin workers...")
+            jl.seval("rmprocs(workers())")
+            _JULIA_WORKERS_READY = False
+            print("Workers terminated. System resources released.")
 
 def _ensure_julia_ready():
     """
@@ -411,86 +827,141 @@ def _ensure_julia_ready():
     This prevents 'import PetThermoTools' from being slow.
     """
     global _JULIA_INITIALIZED
-    
+
     if not _JULIA_INITIALIZED:
-        import os
         import juliapkg
-        from pathlib import Path
-        
+
+        # Must be set BEFORE juliacall's first import anywhere in the
+        # process -- it's read once when libjulia starts, not dynamically,
+        # so setting it later (even earlier in this same function, after
+        # something else has already imported juliacall) would be too late.
+        # Without this, the embedded Julia process defaults to 1 thread,
+        # and MAGEMin_C's own internal parallelism across points inside a
+        # single multi_point_minimization call (used by findLiq_julia and
+        # by the existing equilibrate/equilibrate_multi) never materialises.
+        # Confirmed directly: a 200-point findLiq_julia batch took 614.6s at
+        # 1 thread vs 167.0s at 4 threads (3.68x), same result either way.
+        # Only for the ONE shared, internally-threaded call inside the main
+        # embedded Julia process -- NOT a substitute for the separate
+        # Distributed worker processes _ensure_julia_workers() starts for
+        # path/crystallisation-style multi-row calls: MAGEMin_C's own
+        # minimization functions use Threads.@threads internally, and Julia
+        # forbids a second concurrent/nested use of that from ANY other
+        # thread or task in the same process (confirmed directly: both
+        # Threads.@threads and Threads.@spawn for independent, concurrent
+        # MAGEMin_C sessions either crashed the process outright or raised
+        # "`@threads :static` cannot be used concurrently or nested") -- so
+        # Distributed (separate OS processes, each with its own Julia
+        # runtime) remains the only safe way to run multiple independent
+        # MAGEMin_C sessions at once, and stays unchanged here.
+        #
+        # Deliberately performance-cores-only (not all logical cores, e.g.
+        # 4 of 8 on this machine's Apple Silicon 4P+4E split), even though a
+        # real benchmark (40-row findLiq_julia batch, repeated twice each,
+        # idle machine) measured all-logical-cores as ~18% faster (4
+        # threads: 34.64s/35.17s; 8 threads: 28.55s/28.62s). Kept
+        # conservative on purpose: MAGEMin_C's internal Threads.@threads
+        # :static scheduling waits for the slowest thread every round, so
+        # if something else on the machine is using an efficiency core at
+        # the same time, that thread becomes the straggler EVERY round --
+        # the all-cores setting could then end up slower than this default,
+        # not faster, and leaves no headroom for other concurrent work
+        # either way (the idle-machine benchmark above cannot see this,
+        # since nothing else was competing for a core during it). This
+        # mirrors the known reason MELTS's own multiprocessing pool (which
+        # does use all logical cores, and is why MELTS batches show ~100%
+        # in Activity Monitor vs MAGEMin's ~50%) is a deliberately
+        # heavier-weight, dedicate-the-machine tool.
+        #
+        # To use more threads anyway (e.g. you know nothing else will be
+        # running): set the env var yourself BEFORE `import petthermotools`
+        # (or before calling any MAGEMin function) -- this uses setdefault,
+        # so an already-set value is always honoured, no code change
+        # needed:
+        #     import os
+        #     os.environ["PYTHON_JULIACALL_THREADS"] = "8"  # or your target count
+        #     import petthermotools as ptt
+        os.environ.setdefault("PYTHON_JULIACALL_THREADS", str(get_performance_core_count()))
+
+        # juliacall's own documented recommendation whenever threads > 1:
+        # without this, confirmed directly (macOS crash report) that a real
+        # findLiq_julia call through Python can segfault -- SIGBUS inside
+        # Julia's own JIT codegen lock (jl_generate_fptr_impl), a race
+        # between threads compiling methods concurrently during MAGEMinCalc's
+        # first real use. With it set, the same call converges correctly
+        # with no crash. Trade-off (documented by juliacall itself): this
+        # changes Python's signal handling, so Ctrl-C no longer raises
+        # KeyboardInterrupt while inside a Julia call -- accepted here since
+        # an occasional uninterruptible wait is far preferable to a segfault.
+        os.environ.setdefault("PYTHON_JULIACALL_HANDLE_SIGNALS", "yes")
+
+        # Also must be set before juliacall's first import, same reasoning
+        # as above. Previously these two were only set inside the PUBLIC
+        # activate_petthermotools_env() (before it called this function),
+        # so equilibrate_multi/findLiq_multi's MAGEMin branches -- which
+        # call this function directly, bypassing activate_petthermotools_
+        # env() entirely -- never set them. Without JULIA_CONDAPKG_BACKEND
+        # ="Null", CondaPkg provisions its OWN local Python environment
+        # under the project folder (a `.CondaPkg/.pixi/...` directory) the
+        # first time anything in MAGEMinCalc triggers a PythonCall init,
+        # instead of using JULIA_PYTHONCALL_EXE's target -- confirmed
+        # directly: this not only points PythonCall at the wrong Python,
+        # the resulting fresh package resolution it triggers also silently
+        # pulled in an incompatible Parsers version, breaking MAGEMinCalc's
+        # CSV dependency entirely (`UndefVarError: xparse not defined in
+        # Parsers`) for every subsequent import, not just that one call.
+        os.environ.setdefault("JULIA_PYTHONCALL_EXE", sys.executable)
+        os.environ.setdefault("JULIA_CONDAPKG_BACKEND", "Null")
+
         env_path = Path.home() / ".petthermotools_julia_env"
-        
+
         if env_path.exists():
             # Register the project and version requirement
             os.environ["JULIA_PROJECT"] = str(env_path)
             juliapkg.require_julia("~1.11")
+
+            # Pins Parsers to the 2.x line in juliacall's OWN private
+            # bootstrap project (one per Python environment, e.g.
+            # <env>/julia_env on Windows, ~/anaconda3/julia_env-style on
+            # Mac/conda) -- a DIFFERENT project from ~/.petthermotools_
+            # julia_env above, which install_MAGEMinCalc()/update_
+            # MAGEMinCalc() already pin separately. Both pins are needed:
+            # whichever project's Parsers loads FIRST in this process wins
+            # for the rest of its life (Julia can't load two versions of
+            # one package), and juliacall's own project always loads
+            # first. Without this, a transitive, unconstrained pull of
+            # Parsers in juliacall's project (via CondaPkg -> JSON) can
+            # resolve to Parsers 3.0.0 (the registry's "latest" since
+            # ~Oct 2026, which dropped the PosLen/xparse API MAGEMin_C's
+            # own hard-pinned CSV dependency still needs), permanently
+            # breaking `using MAGEMinCalc` for the rest of the process
+            # with `UndefVarError: xparse not defined in Parsers` /
+            # `PosLen not defined in WeakRefStrings` -- confirmed directly
+            # on a fresh Windows install (petthermotools 1.2.1,
+            # MAGEMinCalc 0.6.4): a clean `pip install` + `install_
+            # MAGEMinCalc()` + `activate_petthermotools_env()` failed this
+            # way every time until this exact fix (juliapkg.add then
+            # juliapkg.resolve) was applied by hand, after which
+            # activate_petthermotools_env() completed and findLiq_multi
+            # converged 10/10. A file-based alternative (a package-shipped
+            # juliapkg.json declaring the same constraint, which juliapkg
+            # also auto-discovers) was tried first and reverted: it only
+            # reaches users on an editable/source install, since `setup.py`
+            # ships `*.jl` files but not `*.json`, so it silently protected
+            # no released install at all. This code-based call has no such
+            # gap -- it's live source, not packaging-dependent data. Only
+            # ever changes anything the FIRST time a given Python
+            # environment's juliacall project doesn't already have this
+            # pin (juliapkg.resolve() is then a one-time cost for that
+            # environment, not a per-call one -- see juliapkg's own
+            # content-hash change-detection).
+            juliapkg.add("Parsers", "69de0a69-1ddd-5017-9359-2bf0b02dc9f0", version="2")
+            juliapkg.resolve()
+
             _JULIA_INITIALIZED = True
             print("Julia environment detected.")
         else:
             print("Julia environment not available. Please run the `install_MAGEMinCalc()` function first.")
-
-def get_performance_core_count():
-    system = platform.system()
-    arch = platform.machine() # 'arm64' or 'x86_64'
-    
-    # --- macOS Logic ---
-    if system == "Darwin":
-        if arch == "arm64":
-            try:
-                # Apple Silicon: perflevel0 is Performance
-                cmd = ["sysctl", "-n", "hw.perflevel0.physicalcpu"]
-                return int(subprocess.check_output(cmd).decode().strip())
-            except Exception:
-                return psutil.cpu_count(logical=False) or 1
-        else:
-            # Intel Mac: No E-cores, so all physical cores are P-cores
-            return psutil.cpu_count(logical=False) or 1
-
-    # --- Windows & Linux Logic (Intel Hybrid/AMD) ---
-    lt = psutil.cpu_count(logical=True) or 1
-    lf = psutil.cpu_count(logical=False) or 1
-
-    if lt > lf:
-        # Heuristic: P-cores have Hyper-threading, E-cores don't.
-        # Math: P = logical - physical
-        p_cores = lt - lf
-        # If calculation seems wrong (e.g., E-cores > P-cores), 
-        # fallback to physical core count.
-        return p_cores if p_cores > 0 else lf
-    
-    # Fallback for non-hyperthreaded or non-hybrid CPUs
-    return lf
-
-def activate_petthermotools_env():
-    '''
-    Activates the custom Julia environment (.petthermotools_julia_env) required 
-    for running MAGEMinCalc calculations via the JuliaCall interface.
-
-    Parameters:
-    ----------
-    None
-
-    Returns:
-    ----------
-    None. Activates the environment using `Pkg.activate`.
-    '''
-    _ensure_julia_ready()
-    from juliacall import Main as jl
-    env_dir = Path.home() / ".petthermotools_julia_env"
-    jl_env_path = env_dir.as_posix()
-    jl.seval(f"""import Pkg
-             Pkg.activate(expanduser("{jl_env_path}"))
-             Pkg.precompile()""")
-    jl.seval("using Distributed")
-    jl.Distributed.addprocs(memory_limit(cores = get_performance_core_count()))
-    jl.seval("@everywhere using MAGEMinCalc")
-    jl.seval(f"""
-        if pkgversion(MAGEMinCalc) != v"0.6.1"
-            error("Incorrect version! Expected v0.6.1. Please run ptt.update_MAGEMinCalc()")
-        else
-             println("Julia Environment Ready. MAGEMinCalc v0.6.1 detected")
-        end"""
-    )
-    
 
 def to_float(x):
     '''
@@ -976,11 +1447,11 @@ def stich(Res, multi = None, Model = None, Frac_fluid = None, Frac_solid = None)
             Order = ['SiO2', 'TiO2', 'Al2O3', 'Cr2O3', 'FeOt', 'MgO', 'CaO', 'Na2O', 'K2O', 'H2O', 'Fe3Fet']
 
         if multi is None:
-            Results = stich_work(Results = Results, Order = Order, Model = "Holland", Frac_fluid = Frac_fluid, Frac_solid = Frac_solid)
+            Results = stich_work(Results = Results, Order = Order, Model = "Green2025", Frac_fluid = Frac_fluid, Frac_solid = Frac_solid)
         else:
             for Ind in Res:
                 Result = Res[Ind].copy()
-                Result = stich_work(Results = Result, Order = Order, Model = "Holland", Frac_fluid = Frac_fluid, Frac_solid = Frac_solid)
+                Result = stich_work(Results = Result, Order = Order, Model = "Green2025", Frac_fluid = Frac_fluid, Frac_solid = Frac_solid)
                 Results[Ind] = Result.copy()
 
     return Results
@@ -1007,7 +1478,6 @@ def stich_work(Results = None, Order = None, Model = "MELTS", Frac_fluid = None,
     Results : dict
         The processed and cleaned result dictionary.
     '''
-    Res = Results.copy()
     if "MELTS" in Model:    
         Results['Conditions'] = Results['Conditions'].rename(columns = {'temperature':'T_C'})
         Results['Conditions'] = Results['Conditions'].rename(columns = {'pressure':'P_bar'})
@@ -1030,19 +1500,20 @@ def stich_work(Results = None, Order = None, Model = "MELTS", Frac_fluid = None,
                 Results[R][Results[R + '_prop']['Mass'] == 0.0] = np.nan
             Results[R] = Results[R][Order]
             if R == "fluid1":
+                fluid = Results[R].copy()
                 El = ['SiO2', 'TiO2', 'Al2O3', 'Cr2O3', 'FeO', 'Fe2O3', 'FeOt', 'Fe3Fet',
                       'MnO','MgO', 'CaO', 'Na2O', 'K2O', 'P2O5']
                 for e in El:
-                    Results[R] = Results[R].drop(columns = e)
-                Results[R].loc[:,'X_H2O_mol'] = (Results[R].loc[:, 'H2O']/18)/(Results[R].loc[:, 'H2O']/18 + Results[R].loc[:, 'CO2']/44)
-                Results[R].loc[:,'X_CO2_mol'] = 1 - Results[R].loc[:, 'X_H2O_mol']
+                    fluid = fluid.drop(columns = e)
+                fluid.loc[:,'X_H2O_mol'] = (fluid.loc[:, 'H2O']/18)/(fluid.loc[:, 'H2O']/18 + fluid.loc[:, 'CO2']/44)
+                fluid.loc[:,'X_CO2_mol'] = 1 - fluid.loc[:, 'X_H2O_mol']
         else:
             Results[R] = Results[R].rename(columns = {'FeO': 'FeOt'})
             Tot = Results[R].sum(axis = 1)
             for el in Results[R]:
                 Results[R][el] = 100*Results[R][el]/Tot
 
-            Results[R]['Fe3Fet'] = Results[R]['O']/(((159.9/2)/71.844)*Results[R]['FeOt'] - Results[R]['FeOt'])
+            Results[R]['Fe3Fet'] = Results[R]['O']/(((159.69/2)/71.844)*Results[R]['FeOt'] - Results[R]['FeOt'])
             Results[R][Results[R + '_prop']['mass_g'] == 0.0] = np.nan
             Results[R] = Results[R][Order]
 
@@ -1164,9 +1635,11 @@ def stich_work(Results = None, Order = None, Model = "MELTS", Frac_fluid = None,
                     else:
                         Results[R] = Results[R].add_suffix('_' + R)
 
-            Results_All = pd.concat([Results_All, Results[R]], axis = 1)
+            if  R != "fluid1":
+                Results_All = pd.concat([Results_All, Results[R]], axis = 1)
 
     Results['All'] = Results_All
+    # print(Results['All'].columns[Results['All'].columns.str.contains('mass_g_')])
     def combine_headers(row):
         return ','.join([col[7:] for col in Results['All'].loc[:, Results['All'].columns.str.contains('mass_g_')].columns if row[col] > 0.0 and not pd.isna(row[col])])
 
@@ -1175,6 +1648,34 @@ def stich_work(Results = None, Order = None, Model = "MELTS", Frac_fluid = None,
     Results['mass_g'] = Results_Mass.fillna(0.0)
     Results['volume_cm3'] = Results_Volume.fillna(0.0)
     Results['rho_kg/m3'] = Results_rho.fillna(0.0)
+
+    if "MELTS" in Model:
+        if Frac_solid or Frac_fluid:
+            if Frac_solid is None:
+                residual_mass = calculate_retained_masses(Results, residual = ['liquid', 'solid'])[0]
+                Results['residual_mass_g'] = residual_mass.copy()
+                residual_mass = residual_mass.add_suffix('_cumsum')
+                residual_mass = residual_mass.loc[:,residual_mass.columns.str.contains("fluid")]
+            elif Frac_fluid is None:
+                residual_mass = calculate_retained_masses(Results, residual = ['liquid', 'fluid'])[0]
+                Results['residual_mass_g'] = residual_mass.copy()
+                residual_mass = residual_mass.add_suffix('_cumsum')
+                residual_mass = residual_mass.loc[:,~residual_mass.columns.str.contains("liquid|fluid")]
+            else:
+                residual_mass = calculate_retained_masses(Results, residual = ['liquid'])[0]
+                Results['residual_mass_g'] = residual_mass.copy()
+                residual_mass = residual_mass.add_suffix('_cumsum')
+                residual_mass = residual_mass.loc[:,~residual_mass.columns.str.contains("liquid")]
+            
+            zero_row = pd.DataFrame(0, index=[0], columns=residual_mass.columns)
+            residual_mass = pd.concat([zero_row, residual_mass], ignore_index = True)
+            Results['mass_g'][residual_mass.columns] = Results['mass_g'][residual_mass.columns] - residual_mass.cumsum()
+
+        if 'fluid1' in Results.keys():
+            if "MELTS" in Model:
+                Results['fluid1'] = fluid.add_suffix('_Fl')
+
+            Results['All'] = pd.concat([Results['All'], Results['fluid1']], axis = 1)
 
     if Results['mass_g'].sum(axis = 1).iloc[-1] == 0.0:
         for R in Results:

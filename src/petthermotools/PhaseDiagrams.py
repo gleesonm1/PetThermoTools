@@ -4,19 +4,15 @@ from petthermotools.GenFuncs import *
 from petthermotools.Plotting import *
 from petthermotools.Path import *
 from petthermotools.MELTS import *
-from petthermotools.core_config import MAX_WORKERS
+from petthermotools.core_config import MAX_WORKERS, resolve_cores
 import multiprocessing
 from multiprocessing import Queue
 from multiprocessing import Process
-from tqdm.notebook import tqdm, trange
+from tqdm.auto import tqdm, trange
 import random
 import time
 import psutil
 
-# try:
-#    from petthermotools.nGibbs_bridge import _nGibbs_models, build_PT_vectors, nGibbsAPI, grid_sample
-# except: 
-#     pass # Installation hint in module __init__.py
 
 
 
@@ -70,7 +66,7 @@ def phaseDiagram_calc(cores = None, Model = None, bulk = None, T_C = None, P_bar
                       Fe3Fet_Liq = None, H2O_Liq = None, CO2_Liq = None,
                       Fe3Fet_init = None, H2O_init = None, CO2_init = None,
                       fO2_buffer = None, fO2_offset = None, i_max = 15, grid = True, refine = None,
-                      Suppress = ['rutile', 'tridymite']):
+                      Suppress = ['rutile', 'tridymite'], quiet_engine = True):
     """
     Calculates a Phase Diagram (P-T grid) for a given bulk composition using MELTS or MAGEMinCalc 
     via parallel processing.
@@ -94,7 +90,7 @@ def phaseDiagram_calc(cores = None, Model = None, bulk = None, T_C = None, P_bar
     P_min_bar, P_max_bar, P_num : float, float, int, optional
         Minimum, maximum, and number of pressure points for the grid creation.
     Fe3Fet_init, H2O_init, CO2_init : float, optional
-        Initial $\text{Fe}^{3+}/\Sigma\text{Fe}$ ratio, $\text{H}_2\text{O}$ (wt%), and $\text{CO}_2$ (wt%) 
+        Initial $\text{Fe}^{3+}/\\Sigma\text{Fe}$ ratio, $\text{H}_2\text{O}$ (wt%), and $\text{CO}_2$ (wt%) 
         content used to initialize the bulk system. These replace the deprecated `_Liq` arguments.
     Fe3Fet_Liq, H2O_Liq, CO2_Liq : float, optional
         **DEPRECATED**. Use `Fe3Fet_init`, `H2O_init`, `CO2_init` instead.
@@ -105,10 +101,15 @@ def phaseDiagram_calc(cores = None, Model = None, bulk = None, T_C = None, P_bar
     i_max : int, optional, default 15
         The maximum number of times the parallel loop will re-attempt to calculate missing P-T points.
     grid : bool, optional, default True
-        If True, a full 2D T-P meshgrid is created. If False, T\_C and P\_bar must be 1D arrays of the same length.
+        If True, a full 2D T-P meshgrid is created. If False, T\\_C and P\\_bar must be 1D arrays of the same length.
     refine : int, optional
-        The number of times to run `phaseDiagram_refine` after the initial calculation to improve 
+        The number of times to run `phaseDiagram_refine` after the initial calculation to improve
         phase boundary resolution.
+    quiet_engine : bool, default True
+        If True, redirects the MELTS engine's stdout/stderr to the null device for the duration of
+        each calculation, which can give a significant speed-up by avoiding large volumes of text
+        being written to the console/notebook. Set to False to inspect the raw engine output for
+        debugging purposes.
 
     Returns:
     --------
@@ -228,9 +229,7 @@ def phaseDiagram_calc(cores = None, Model = None, bulk = None, T_C = None, P_bar
         if fO2_buffer == "NNO":
             fO2_buffer = "nno"
 
-    if cores is None:
-        # cores = multiprocessing.cpu_count()
-        cores = MAX_WORKERS
+    cores = resolve_cores(cores)
 
     if Model is None:
         Model = "MELTSv1.0.2"
@@ -381,23 +380,40 @@ def phaseDiagram_calc(cores = None, Model = None, bulk = None, T_C = None, P_bar
                         P_path_bar = P_path_bar[:499]
 
                 if "MELTS" in Model:
-                    if j % 3 == 0:
+                    if j % 3 == 0 and len(T_path_C) > 0:
                         ed = (5*np.random.random())
-                        T_path_C = T_path_C[round(len(T_path_C)/ed):]
-                        P_path_bar = P_path_bar[round(len(P_path_bar)/ed):]
+                        # ed can land arbitrarily close to 0 (np.random.random() can even
+                        # return exactly 0.0), which used to make len(...)/ed blow past the
+                        # array length (or divide by zero outright) and leave an empty slice.
+                        # Clamp the cut point into [0, len-1] so at least one point survives.
+                        cut = round(len(T_path_C)/ed) if ed > 0 else 0
+                        cut = min(cut, len(T_path_C)-1)
+                        T_path_C = T_path_C[cut:]
+                        P_path_bar = P_path_bar[cut:]
 
                 if j % 2 > 0:
                     T_path_C = np.flip(T_path_C)
                     P_path_bar = np.flip(P_path_bar)
 
+                # Once the number of still-missing points drops below `cores` (common in
+                # later retry rounds as the grid fills in), the fixed-size i*A:(i+1)*A share
+                # below leaves nothing for the higher-index workers -- T_path_C/P_path_bar end
+                # up empty, and path_MELTS's `T[0]` then raises IndexError. Skip spawning a
+                # worker with no points instead of crashing; the next round still has the full
+                # set of not-yet-calculated points to retry (nothing here is deleted from
+                # `flat`), so no points are silently dropped.
+                if len(T_path_C) == 0:
+                    continue
+
                 q = Queue()
-                p = Process(target = path, args = (q,i), kwargs = {'Model': Model, 'comp': comp, 
-                                                                'T_path_C': T_path_C, 
-                                                                'P_path_bar': P_path_bar, 
-                                                                'fO2_buffer': fO2_buffer, 
+                p = Process(target = path, args = (q,i), kwargs = {'Model': Model, 'comp': comp,
+                                                                'T_path_C': T_path_C,
+                                                                'P_path_bar': P_path_bar,
+                                                                'fO2_buffer': fO2_buffer,
                                                                 'fO2_offset': fO2_offset,
                                                                 'Suppress': Suppress,
-                                                                'find_liquidus': False})
+                                                                'find_liquidus': False,
+                                                                'quiet_engine': quiet_engine})
 
                 ps.append([p,q, i])
                 p.start()
@@ -554,12 +570,13 @@ def phaseDiagram_calc(cores = None, Model = None, bulk = None, T_C = None, P_bar
     if refine is not None:
         for i in range(refine):
             Combined = phaseDiagram_refine(Data = Combined, Model = Model, bulk = bulk, Fe3Fet_Liq=Fe3Fet_init, cores = cores,
-                                        H2O_Liq=H2O_init, CO2_Liq=CO2_init, fO2_buffer=fO2_buffer, fO2_offset=fO2_offset, i_max = i_max)
+                                        H2O_Liq=H2O_init, CO2_Liq=CO2_init, fO2_buffer=fO2_buffer, fO2_offset=fO2_offset, i_max = i_max,
+                                        quiet_engine = quiet_engine)
 
     return Combined
 
-def phaseDiagram_refine(Data = None, Model = None, bulk = None, Fe3Fet_Liq = None, H2O_Liq = None, CO2_Liq = None, 
-                        fO2_buffer = None, fO2_offset = None, i_max = 15, cores = None):
+def phaseDiagram_refine(Data = None, Model = None, bulk = None, Fe3Fet_Liq = None, H2O_Liq = None, CO2_Liq = None,
+                        fO2_buffer = None, fO2_offset = None, i_max = 15, cores = None, quiet_engine = True):
     """
     Refines an existing Phase Diagram calculation by identifying and calculating new P-T points 
     near inferred phase boundaries.
@@ -585,12 +602,16 @@ def phaseDiagram_refine(Data = None, Model = None, bulk = None, Fe3Fet_Liq = Non
         Offset to the $\text{f}\text{O}_2$ buffer value (log units).
     i_max : int, optional, default 15
         The maximum number of attempts for the sub-call to `phaseDiagram_calc` to resolve new points.
+    quiet_engine : bool, default True
+        Passed through to the `phaseDiagram_calc` sub-call; if True, redirects the MELTS engine's
+        stdout/stderr to the null device for the duration of each calculation. Set to False to
+        inspect the raw engine output for debugging purposes.
 
     Returns:
     --------
     pandas.DataFrame
-        A consolidated DataFrame containing the original data, the newly interpolated data (for 
-        homogeneous regions), and the newly calculated data (for phase boundary regions), 
+        A consolidated DataFrame containing the original data, the newly interpolated data (for
+        homogeneous regions), and the newly calculated data (for phase boundary regions),
         providing a refined P-T phase diagram.
     """
     
@@ -625,8 +646,6 @@ def phaseDiagram_refine(Data = None, Model = None, bulk = None, Fe3Fet_Liq = Non
     flattened_P = np.round(P.flatten(), 2)
 
     # Check for matches and print them
-    matching_values_T = [value for value in flattened_T if value in unique_combined_T_C]
-    matching_values_P = [value for value in flattened_P if value in unique_combined_P_bar]
 
     matching_df = Data.copy()
     # matching_df = matching_df.drop(columns = 'Phase List')
@@ -740,9 +759,10 @@ def phaseDiagram_refine(Data = None, Model = None, bulk = None, Fe3Fet_Liq = Non
         matching_df = matching_df.reset_index(drop = True)
 
     New = phaseDiagram_calc(cores = cores,
-                            Model = Model, bulk = bulk, T_C = T_C, P_bar = P_bar, 
-                            Fe3Fet_init = Fe3Fet_Liq, H2O_init = H2O_Liq, CO2_init = CO2_Liq, 
-                            fO2_buffer = fO2_buffer, fO2_offset = fO2_offset, i_max = i_max, grid = False)
+                            Model = Model, bulk = bulk, T_C = T_C, P_bar = P_bar,
+                            Fe3Fet_init = Fe3Fet_Liq, H2O_init = H2O_Liq, CO2_init = CO2_Liq,
+                            fO2_buffer = fO2_buffer, fO2_offset = fO2_offset, i_max = i_max, grid = False,
+                            quiet_engine = quiet_engine)
     
 
     # A = New.values
@@ -759,263 +779,6 @@ def phaseDiagram_refine(Data = None, Model = None, bulk = None, Fe3Fet_Liq = Non
     out = out.dropna(subset = ['T_C'])
 
     return out
-
-def tidy_phaseDiagram(Data = None, Model = None, bulk = None, Fe3Fet_Liq = None, H2O_Liq = None, fO2_buffer = None, fO2_offset = None, i_max = 25):
-    Combined = Data.copy()
-    T_C = Combined.loc[np.where(Combined['h'] != 0.0)[0], 'T_C'].values
-    P_bar = Combined.loc[np.where(Combined['h'] != 0.0)[0], 'P_bar'].values
-
-    Combined = Combined.loc[np.where(Combined['h'] != 0.0)[0],:]
-    Combined = Combined.reset_index(drop = True)
-
-    New = phaseDiagram_calc(cores = 1, Model = Model, bulk = bulk, T_C = T_C, P_bar = P_bar, Fe3Fet_Liq = Fe3Fet_Liq, H2O_Liq = H2O_Liq, fO2_buffer = fO2_buffer, fO2_offset = fO2_offset, i_max = i_max, grid = False)
-
-    out = pd.concat([New,Combined])
-
-    out['T_C'] = np.round(out['T_C'], 2)
-    out['P_bar'] = np.round(out['P_bar'], 2)
-    out = out.sort_values(['T_C', 'P_bar'])
-    out = out.reset_index(drop = True)
-    out = out.dropna(subset = ['T_C'])
-
-    return out
-
-
-# def phaseDiagram_eq(cores = None, Model = None, bulk = None, T_C = None, P_bar = None, T_min_C = None, T_max_C = None, T_num = None, P_min_bar = None, P_max_bar = None, P_num = None, Fe3Fet_Liq = None, H2O_Liq = None, fO2_buffer = None, fO2_offset = None, number_max = 50):
-#     """
-#     Calculates the phase diagram for a given bulk composition over a
-#     range of temperatures and pressures.
-
-#     Parameters:
-#     -----------
-#     cores : int or None, optional
-#         The number of cores to use for multiprocessing, default is set to the number of logical processors available.
-#     Model : str or None, optional
-#         The thermodynamic model to use, either 'MELTSv1.0.2' or 'Holland'. Default is None.
-#     bulk : dict, pandas.core.series.Series
-#         The bulk composition to use. Can be a dictionary with the element names and mole
-#         fractions, a pandas series.
-#     T_C : array-like or None, optional
-#         The temperature range (in degrees Celsius) to calculate the phase diagram over. If
-#         T_min_C is given and T_C is None, this array is generated automatically. Default is None.
-#     P_bar : array-like or None, optional
-#         The pressure range (in bars) to calculate the phase diagram over. If P_min_bar is given
-#         and P_bar is None, this array is generated automatically. Default is None.
-#     T_min_C : float or None, optional
-#         The minimum temperature (in degrees Celsius) to calculate the phase diagram over. Default is None.
-#     T_max_C : float or None, optional
-#         The maximum temperature (in degrees Celsius) to calculate the phase diagram over. Default is None.
-#     T_num : int or None, optional
-#         The number of temperature steps to calculate the phase diagram over. Default is None.
-#     P_min_bar : float or None, optional
-#         The minimum pressure (in bars) to calculate the phase diagram over. Default is None.
-#     P_max_bar : float or None, optional
-#         The maximum pressure (in bars) to calculate the phase diagram over. Default is None.
-#     P_num : int or None, optional
-#         The number of pressure steps to calculate the phase diagram over. Default is None.
-#     Fe3Fet_Liq : float or None, optional
-#         The Fe3+/Fet ratio of the liquid for the bulk composition. Default is None.
-#     H2O_Liq : float or None, optional
-#         The H2O content of the liquid for the bulk composition. Default is None.
-#     fO2_buffer : str or None, optional
-#         The oxygen buffer to use for MELTS. Default is None.
-#     fO2_offset : float or None, optional
-#         The oxygen buffer offset to use for MELTS. Default is None.
-#     number_max : int, optional
-#         The maximum number of calculations to perform in a single Holland model calculation.
-#         If there are more than this number of calculations to perform, multiprocessing is used.
-#         Default is 50.
-
-#     Returns:
-#     --------
-#     pandas.core.frame.DataFrame
-#         A dataframe containing the equilibrium phase assemblage(s) for the given bulk
-#         composition over the range of temperatures and pressures specified.
-#     """
-#     comp = bulk.copy()
-
-#     if cores is None:
-#         cores = multiprocessing.cpu_count()
-
-#     if Model is None:
-#         Model = "MELTSv1.0.2"
-
-#     if Model == "Holland":
-#         import pyMAGEMINcalc as MM
-
-#     # if comp is entered as a pandas series, it must first be converted to a dict
-#     if type(comp) == pd.core.series.Series:
-#         comp = comp.to_dict()
-
-#     # ensure the bulk composition has the correct headers etc.
-#     comp = comp_fix(Model = Model, comp = comp, Fe3Fet_Liq = Fe3Fet_Liq, H2O_Liq = H2O_Liq)
-
-#     if T_min_C is not None:
-#         T_C = np.linspace(T_min_C, T_max_C, T_num)
-
-#     if P_min_bar is not None:
-#         P_bar = np.linspace(P_min_bar, P_max_bar, P_num)
-
-#     T, P = np.meshgrid(T_C, P_bar)
-
-#     T_flat = np.round(T.flatten(),2)
-#     P_flat = np.round(P.flatten(),2)
-
-#     if "MELTS" in Model:
-#         A = len(P_flat)//cores
-#         B = len(P_flat) % cores
-#         if A > 0:
-#             Group = np.zeros(A) + cores
-#             if B > 0:
-#                 Group = np.append(Group, B)
-#         else:
-#             Group = np.array([B])
-
-#         qs = []
-#         q = Queue()
-#         c = 0
-#         #Combined = pd.DataFrame(columns = ['T_C', 'P_bar'], data = np.zeros((1,2)))
-#         for j in tqdm(range(len(Group))):
-#             ps = []
-#             for i in range(int(cores*j), int(cores*j + Group[j])):
-#                 p = Process(target = equilibrate, args = (q,i), kwargs = {'Model': Model, 'comp': comp, 'T_C': T_flat[i], 'P_bar': P_flat[i], 'fO2_buffer': fO2_buffer, 'fO2_offset': fO2_offset})
-
-#                 ps.append(p)
-#                 p.start()
-
-#             TIMEOUT = 60 #+ #0.5*len(T_flat)
-#             start = time.time()
-#             for p in ps:
-#                 if TIMEOUT  - (time.time() - start) > 10:
-#                     try:
-#                         ret = q.get(timeout = TIMEOUT - (time.time() - start))
-#                     except:
-#                         ret = []
-
-#                 else:
-#                     try:
-#                         ret = q.get(timeout = 10)
-#                     except:
-#                         ret = []
-
-#                 qs.append(ret)
-
-#             for p in ps:
-#                 p.kill()
-
-#         Results = {}
-#         for i in range(len(qs)):
-#             if len(qs[i]) > 0:
-#                 Res, index = qs[i]
-#                 Results['index = ' + str(index)] = Res
-
-#         if "MELTS" in Model:
-#             Results = stich(Results, multi = True, Model = Model)
-
-#         for i in Results.keys():
-#             if c == 0:
-#                 if "MELTS" in Model:
-#                     Combined = Results[i]['All'].copy()
-#                 else:
-#                     Combined = Results[i].copy()
-#                 c = 1
-#             else:
-#                 if "MELTS" in Model:
-#                     Combined = pd.concat([Combined, Results[i]['All']], axis = 0, ignore_index = True)
-#                 else:
-#                     try:
-#                         Combined = pd.concat([Combined, Results[i]], axis = 0, ignore_index = True)
-#                     except:
-#                         continue
-
-#     if Model == "Holland":
-#         Combined = pd.DataFrame()
-#         if len(T_flat) < number_max:
-#             c = 0
-#             for i in tqdm(range(len(T_flat))):
-#                 try:
-#                     Results = MM.equilibrate(Model = Model, P_bar = P_flat[i], T_C = T_flat[i], comp = comp, fO2_buffer = fO2_buffer, fO2_offset = fO2_offset)
-#                     Combined = pd.concat([Combined, Results], axis = 0, ignore_index = True)
-#                 except:
-#                     pass
-#         else:
-#             s = len(T_flat)//number_max
-#             A = s//cores
-#             B = s % cores
-
-#             if A > 0:
-#                 Group = np.zeros(A) + cores
-#             if B > 0:
-#                 if A > 0:
-#                     Group = np.append(Group, B)
-#                 else:
-#                     Group = np.array([B])
-
-#             qs = []
-#             q = Queue()
-#             for j in tqdm(range(len(Group))):
-#                 ps = []
-#                 for i in range(int(cores*j), int(cores*j + Group[j])):
-#                     T2 = T_flat[i*number_max:i*number_max+number_max]
-#                     P2 = P_flat[i*number_max:i*number_max+number_max]
-#                     p = Process(target = equilibrate, args = (q,i), kwargs = {'Model': Model, 'comp': comp, 'T_C': T2, 'P_bar': P2, 'fO2_buffer': fO2_buffer, 'fO2_offset': fO2_offset})
-
-#                     ps.append(p)
-#                     p.start()
-
-#                 for p in ps:
-#                     try:
-#                         ret = q.get()
-#                     except:
-#                         ret = []
-
-#                     qs.append(ret)
-
-#                 for p in ps:
-#                     p.kill()
-
-#             for i in range(len(qs)):
-#                 if len(qs[i]) > 0:
-#                     Res, index = qs[i]
-#                     Combined = pd.concat([Combined, Res], axis = 0, ignore_index = True)
-
-#     if len(Combined['T_C']) < len(T_flat):
-#         flat = np.round(np.array([T.flatten(), P.flatten()]).T,2)
-#         Res_flat = np.round(np.array([Combined['T_C'].values, Combined['P_bar'].values]).T,2)
-#         new_flat = flat[np.where((flat[:, None] == Res_flat).all(-1).any(-1) == False)]
-
-#         # Combined['T_C'] = np.round(Combined['T_C'].values, 2)
-#         # Combined['P_bar'] = np.round(Combined['P_bar'].values, 2)
-
-#         for i in range(len(new_flat)):
-#             df = pd.DataFrame(columns = ['T_C', 'P_bar'])
-#             df.loc[0] = new_flat[i]
-
-#             Combined = pd.concat([Combined, df], axis = 0, ignore_index = True)
-
-#     return Combined
-
-# def equilibrate(q, index,*, Model = None, P_bar = None, T_C = None, comp = None, fO2_buffer = None, fO2_offset = None):
-
-#     if "MELTS" in Model:
-#         Results = equilibrate_MELTS(Model = Model, P_bar = P_bar, T_C = T_C, comp = comp, fO2_buffer = fO2_buffer, fO2_offset = fO2_offset)
-#         q.put([Results, index])
-#         return
-
-#     if "Holland" in Model:
-#         import pyMAGEMINcalc as MM
-#         #from tqdm.notebook import tqdm, trange
-#         Combined = pd.DataFrame()
-#         for i in range(len(T_C)):
-#             try:
-#                 Results = MM.equilibrate(Model = Model, P_bar = P_bar[i], T_C = T_C[i], comp = comp, fO2_buffer = fO2_buffer, fO2_offset = fO2_offset)
-#                 Combined = pd.concat([Combined, Results], axis = 0, ignore_index = True)
-#             except:
-#                 pass
-
-#         q.put([Combined, index])
-#         return
-
 
 def animate_phaseDiagram(base_kwargs, frame_kwargs, P_units="bar", T_units="C",
                          label=True, colormap=None, interval=500):
