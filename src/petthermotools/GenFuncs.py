@@ -29,22 +29,31 @@ def _quiet_engine_output():
     Restores the original descriptors in a `finally`, including on an exception, so a worker's own
     traceback (printed via fd 2 by the normal Python/multiprocessing machinery) is never silently
     lost -- only the engine's own writes, made *inside* this block, are discarded.
+
+    sys.stdout/sys.stderr are swapped for a devnull text stream too: in a real Windows console
+    they are _WindowsConsoleIO objects that write through fd 1/2 with WriteConsoleW, which fails
+    on the null device ("OSError: [WinError 1] Incorrect function") at the first Python print.
     """
     sys.stdout.flush()
     sys.stderr.flush()
     saved = {fd: os.dup(fd) for fd in (1, 2)}
+    saved_streams = sys.stdout, sys.stderr
     devnull = os.open(os.devnull, os.O_WRONLY)
+    devnull_text = open(os.devnull, "w")
     try:
         os.dup2(devnull, 1)
         os.dup2(devnull, 2)
+        sys.stdout = sys.stderr = devnull_text
         yield
     finally:
+        sys.stdout, sys.stderr = saved_streams
         sys.stdout.flush()
         sys.stderr.flush()
         for fd, dup in saved.items():
             os.dup2(dup, fd)
             os.close(dup)
         os.close(devnull)
+        devnull_text.close()
 
 
 _quiet_redirect_done = False   # see _permanently_quiet_engine_output below; one flag per
@@ -84,6 +93,10 @@ def _permanently_quiet_engine_output():
     os.dup2(devnull, 1)
     os.dup2(devnull, 2)
     os.close(devnull)
+    # In a real Windows console sys.stdout/sys.stderr are _WindowsConsoleIO, which cannot write to
+    # the null device now behind fd 1/2 (OSError: [WinError 1] at the first Python print, e.g.
+    # MELTSdynamic's own banner, which killed every worker). Point them at devnull as well.
+    sys.stdout = sys.stderr = open(os.devnull, "w")
     _quiet_redirect_done = True
 
 
