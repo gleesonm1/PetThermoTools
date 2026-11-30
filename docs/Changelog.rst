@@ -2,6 +2,45 @@
 Change Log
 ================================================
 
+Version 1.3.4 (Nov 2026)
+====================================
+The trace element engine now loads with ``import petthermotools as ptt``: it is available as ``ptt.te`` (e.g. ``ptt.te.calc_trace_conc``, ``ptt.te.coeffs``), and the main functions are also available directly (``ptt.calc_trace_conc``, ``ptt.show_trace_models``, ``ptt.show_trace_citations``, ``ptt.PxTraceElementCalculator``, ``ptt.OlTraceElementCalculator``, ``ptt.GrtTraceElementCalculator``). The separate ``from petthermotools.trace_engine import trace_engine as te`` import still works.
+te.show_models() and te.show_citations() are renamed show_trace_models() and show_trace_citations(), so their purpose is clear at the top level of ptt. The old names still work with ``te.``.
+
+Version 1.3.1 (Nov 2026)
+====================================
+Trace element engine (beta): new composition-dependent partitioning models for low-Ca pyroxene after Sun & Liang (2013) ("Sun2013"), olivine REE + Y after Sun & Liang (2014) ("Sun2014") and garnet after Sun & Liang (2013) ("Sun2013", passed as partition_models={"garnet": "Sun2013"}), each checked against the authors' own calculators. The olivine model from v1.3.0 is registered as "Beattie1991" (the v1.3.0 notes incorrectly called it "Beattie1993").
+New te.show_models() and te.show_citations() list the available partitioning models for each phase, with short notes on each model and the references to cite.
+Sun2012 now uses the same Avogadro constant and unrounded coefficients as the authors' calculator, so clinopyroxene partition coefficients may shift very slightly compared with v1.3.0. Wood1997 no longer prints numpy RuntimeWarnings for rows without a pyroxene.
+Fractional melting (Frac=True) is now enabled in AdiabaticDecompressionMelting for the MELTS models: melt is removed at each step, and the cumulative extracted melt is reported (mass_g column liquid1_cumsum). calc_trace_conc recognises these results and carries the residue's trace element concentrations from one step to the next, so incompatible elements are correctly depleted in later melts. Fractional melting is not yet available for MAGEMin models (a message is printed if requested).
+AdiabaticDecompressionMelting no longer rescales the mass_g_ columns of Results['All'] to fractions of the starting mass, and no longer returns Results['mass_frac']; masses are now reported in grams (the starting system is 100 g), consistent with the other calculation functions.
+New MgO_limit keyword on multi_path and the crystallisation wrapper functions (isobaric_crystallisation, isochoric_crystallisation, polybaric_crystallisation_path, polybaric_crystallisation_onestep): ends a calculation once the MgO content of the liquid (wt%) falls below this value. MELTS models only; ignored with a warning for MAGEMin models.
+
+Version 1.3.0 (Nov 2026)
+====================================
+Beta release of the trace element engine (petthermotools.trace_engine). calc_trace_conc calculates trace element concentrations in the liquid and in each phase along the output of crystallisation or melting calculations (e.g. isobaric_crystallisation, AdiabaticDecompressionMelting), using either a built-in set of partition coefficients (D_Gibson_2010), your own coefficients supplied as a dictionary, or composition-dependent partitioning models for specific phases.
+Composition-dependent models included in this beta: clinopyroxene REE + Y partitioning after Sun & Liang (2012) ("Sun2012", checked against the authors' own spreadsheet calculator) and Wood & Blundy (1997) ("Wood1997"), and olivine partitioning after Beattie (1993) ("Beattie1993").
+Load it with: from petthermotools.trace_engine import trace_engine as te. As a beta, function names and options may still change in future releases; please report any problems.
+
+Version 1.2.3 (Oct 2026)
+====================================
+multi_path, equilibrate_multi, findLiq_multi and saturation_pressure now use a more robust calculation engine by default. The previous implementation could reuse a MELTS engine's internal state between unrelated rows of a batch, which was found to occasionally produce silently incorrect results (confirmed in roughly 1 in 8 runs at the scale tested for multi_path); every row now always starts from a freshly initialised engine unless you explicitly ask for reuse.
+As part of this change, a stuck or crashed calculation within a batch is now handled individually, instead of the whole batch/round waiting on or being discarded by it, and stray worker processes left behind after a crashed or interrupted calculation are now properly cleaned up rather than lingering in the background.
+multi_path now reports the timeout being used at the start of a calculation, and gives a clearer breakdown at the end (completed / returned partial results after a crash / returned partial results after timing out / returned no results) instead of a single success/fail count that could under-report calculations that actually returned usable partial results.
+Fixed a bug where multi_path, equilibrate_multi, findLiq_multi and saturation_pressure could silently produce incorrect or incomplete results when a pandas Series (e.g. a DataFrame column, such as T_C=data['Temperature']) was passed directly for T_C/P_bar, rather than a plain number, list, or numpy array.
+Faster result assembly for large batch calculations.
+
+Version 1.2.2 (Oct 2026)
+====================================
+Fixed a Julia package conflict (Parsers.jl) that could prevent MAGEMin calculations from running at all on a fresh install, including via a Julia environment used internally by juliacall that install_MAGEMinCalc()/update_MAGEMinCalc() could not reach directly.
+install_MAGEMinCalc() and update_MAGEMinCalc() now warn if they are about to overwrite a local development version of MAGEMinCalc, and their docstrings now explain that the Julia environment they manage is shared by every Python environment on your machine, not created separately for each one.
+
+Version 1.2.1 (Oct 2026)
+====================================
+findLiq_multi rebuilt on a faster, more robust calculation engine: better reliability at scale, a progress bar, and support for MAGEMin models (previously unavailable for findLiq_multi).
+Fixed the MELTS engine's own startup banner and status text (e.g. "alphaMELTS for Python version...", "Setting calculation mode to...") leaking into notebook output during batch calculations (equilibrate_multi, findCO2_multi, multi_path, saturation_pressure, and others).
+The cores argument on the parallel calculation functions now also accepts 'performance' (the default, performance cores only) or 'all' (every logical core); invalid values now raise a clear error instead of being silently misused.
+
 Version 1.2.0 (Oct 2026)
 ====================================
 New quiet_engine keyword (default True) on multi_path, the crystallisation/decompression wrapper functions, equilibrate_multi, findCO2_multi, findLiq_multi, supCalc, mineral_cosaturation, saturation_pressure, phaseDiagram_calc and AdiabaticDecompressionMelting: suppresses the MELTS engine's console output for a sizeable speed-up in batch calculations. Set quiet_engine=False to see the raw engine output for debugging.

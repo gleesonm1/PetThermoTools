@@ -2,118 +2,65 @@
 Tier A regression test for Mechanism 1 of the "stray python processes left
 in Task Manager/Activity Monitor after a failed calculation" symptom.
 
-Path.py's batch drain loop (Path.py:602-633) only calls `p.join()` on the
-*timeout* exit path:
+Originally written against multi_path_v1's batch drain loop (Path.py, now
+multi_path_v1), which only called `p.join()` on the *timeout* exit path, never
+on the natural-exit path taken every time a worker finishes or crashes before
+the round's timeout -- the common case. On POSIX this leaves the already-
+exited child as a zombie: an entry in the process table (visible in
+`ps`/Activity Monitor, ~0% CPU, harmless individually) that lingers until
+something calls join()/wait() on it. On Windows the equivalent is an unclosed
+process handle.
 
-    except Empty:
-        if not p.is_alive():
-            break                          # <-- no p.join() here
-        if time.time() - start > timeout:
-            p.terminate()
-            p.join()                       # <-- only reached on timeout
-            ...
+multi_path is v2 now (mp_utils.run_tasks-based). Its supervisor calls
+`is_alive()` on every worker it retires, and CPython's `is_alive()` reaps an
+exited child (waitpid on POSIX) -- so v2 does not have the v1 bug. This test
+checks the outcome (no worker left unreaped after multi_path returns), not
+whether `.join()` specifically was called.
 
-The natural-exit branch -- taken every time a worker finishes or crashes
-*before* the round's timeout, which is the common case -- never joins the
-process. On POSIX this leaves the already-exited child as a zombie: an
-entry in the process table (visible in `ps`/Activity Monitor, ~0% CPU,
-harmless individually) that lingers until something calls join()/wait() on
-it. On Windows the equivalent is an unclosed process handle. Over a long
-session with many batches/rounds this accumulates -- a plausible explanation
-for stray python processes that "don't go away" after failed calculations.
-
-This test spies on multiprocessing.Process to record whether `.join()` was
-actually called on every worker multi_path creates, using a fake worker (see
-test_multi_path_supervisor.py) so no alphaMELTS/Julia install is needed.
+The actual check runs in a separate interpreter (_process_reaping_repro.py),
+bounded by killing the whole process tree if it doesn't return in time. An
+earlier version of the repro swapped a Process subclass into
+mp_utils._CTX.Process and hung on ubuntu/Python 3.10 CI only; see the repro's
+docstring for the replacement approach and the faulthandler stack dumps it
+now prints if it ever hangs again.
 """
-import importlib
-import multiprocessing
+from pathlib import Path
 
-import numpy as np
-import pytest
+from _proc_helpers import run_script_capped
 
-# See test_import_hygiene.py: `import petthermotools.Path` is shadowed by
-# pathlib.Path via the package's own `from .Path import *`.
-ptt_path = importlib.import_module("petthermotools.Path")
+_REPRO = Path(__file__).resolve().parent / "_process_reaping_repro.py"
 
-COMP = {
-    'SiO2_Liq': 52.0, 'TiO2_Liq': 2.0, 'Al2O3_Liq': 13.0, 'FeOt_Liq': 9.0,
-    'MgO_Liq': 9.0, 'CaO_Liq': 10.0, 'Na2O_Liq': 2.0, 'K2O_Liq': 0.4,
-    'P2O5_Liq': 0.2, 'Fe3Fet_Liq': 0.2, 'H2O_Liq': 2.0,
-}
+# A round (spawn, run, report) should take at most a few seconds for these
+# fast, non-hanging fake workers; generous headroom for a busy CI machine.
+_CAP_S = 60
 
 
-class _JoinTrackingProcess(multiprocessing.Process):
-    """A drop-in replacement for multiprocessing.Process that records every
-    instance created and whether .join() was ever called on it. Only the
-    parent-side wrapper is subclassed -- the target/args/kwargs sent to the
-    child across the spawn boundary are unaffected, so this does not change
-    what actually runs in the worker."""
-
-    created = []
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.join_called = False
-        _JoinTrackingProcess.created.append(self)
-
-    def join(self, *args, **kwargs):
-        self.join_called = True
-        return super().join(*args, **kwargs)
-
-
-def _fake_worker_completes_instantly(q, index, **kwargs):
-    """A well-behaved worker that finishes well within any reasonable
-    timeout -- i.e. it always takes the natural-exit branch, never the
-    timeout branch, isolating Mechanism 1 from the terminate()/timeout
-    behaviour covered separately in test_multi_path_supervisor.py."""
-    for i in list(index)[:3]:
-        q.put([i, -1, "Start"])
-        q.put([i, 0, {"Conditions": {}, "_dummy_keys": []}])
-
-
-@pytest.mark.xfail(
-    raises=AssertionError,  # only the intended failure counts as "expected"
-    reason=(
-        "Known bug (Mechanism 1): Path.py's batch drain loop only calls "
-        "p.join() on the timeout exit path (Path.py:622-623). The natural-"
-        "exit path (Path.py:616-617, `if not p.is_alive(): break`) never "
-        "joins the process, leaving an unreaped zombie/handle behind for "
-        "every worker that finishes or crashes before the round timeout. "
-        "See the cleanup plan, Part(ii)#1 (persistent worker pool that "
-        "reaps every task regardless of how it exited)."
-    ),
-    strict=False,
-)
-def test_every_worker_process_is_joined_after_natural_exit():
-    _JoinTrackingProcess.created.clear()
-    orig_process = ptt_path.Process
-    orig_worker = ptt_path.path_multi
-    ptt_path.Process = _JoinTrackingProcess
-    ptt_path.path_multi = _fake_worker_completes_instantly
-    try:
-        ptt_path.multi_path(
-            Model="MELTSv1.0.2",
-            comp=COMP,
-            T_C=1200.0,
-            P_bar=np.array([1000.0, 2000.0, 3000.0, 4000.0, 5000.0]),
-            cores=2,
-            timeout=5,
-            multi_processing=True,
-            Print_suppress=True,
+def test_every_worker_process_is_reaped_after_natural_exit(tmp_path):
+    run = run_script_capped([_REPRO, tmp_path / "worker_pids.txt"], tmp_path, cap_s=_CAP_S)
+    if not run.started:
+        raise AssertionError(
+            f"harness problem: the script never got as far as calling multi_path.\n"
+            f"stdout:\n{run.out}\nstderr:\n{run.err[-2000:]}"
         )
-    finally:
-        ptt_path.Process = orig_process
-        ptt_path.path_multi = orig_worker
-
-    assert _JoinTrackingProcess.created, "no worker processes were created -- test setup is broken"
-
-    for proc in _JoinTrackingProcess.created:
-        assert not proc.is_alive(), "worker should have exited on its own well within the timeout"
-
-    unjoined = [p.pid for p in _JoinTrackingProcess.created if not p.join_called]
-    assert not unjoined, (
-        f"{len(unjoined)}/{len(_JoinTrackingProcess.created)} worker process(es) "
-        f"exited without ever having .join() called on them (pids: {unjoined}) "
-        "-- left as zombies / unclosed handles."
+    # stderr holds faulthandler stack dumps of every still-running process
+    # (see _process_reaping_repro.py), so show plenty of it on a hang.
+    assert run.finished, (
+        f"the script was still running {_CAP_S}s after it started -- "
+        f"multi_path hung instead of returning.\nstdout:\n{run.out}\nstderr:\n{run.err[-12000:]}"
     )
+    assert run.returncode == 0, f"script raised:\n{run.err[-2000:]}"
+
+    result = next((line.split("=", 1)[1] for line in run.out.splitlines() if line.startswith("RESULT=")), None)
+    assert result is not None, f"no RESULT= line in output:\n{run.out}"
+
+    if result == "NO_WORKERS":
+        raise AssertionError("no worker processes were created -- test setup is broken")
+    if result.startswith("STILL_ALIVE"):
+        raise AssertionError(f"worker(s) still running after multi_path returned ({result})")
+    if result.startswith("UNJOINED"):
+        n = result.split(":", 1)[1]
+        raise AssertionError(
+            f"{n} worker process(es) exited without ever having .join() called on "
+            "them -- left as zombies / unclosed handles."
+        )
+    assert result == "OK", f"unexpected RESULT={result}"

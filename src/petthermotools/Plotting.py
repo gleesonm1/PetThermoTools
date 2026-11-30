@@ -537,6 +537,11 @@ def phase_mass_comparison(Results=None, x_axis = "MgO_Liq", phase = "liquid1", c
 
     return f, a    
 
+def _phase_mass_col(mass_df, phase):
+    # Fractional runs report the removed phase as <phase>_cumsum: the solids for fractional
+    # crystallisation, the liquid for fractional melting. Use it per phase where it exists.
+    return phase + "_cumsum" if phase + "_cumsum" in mass_df.columns else phase
+
 def phase_plot(Results, x_axis = None, y_axis = None, cmap = "Reds", lines = False):
     """
     Create stacked phase mass-fraction plots from thermodynamic model results.
@@ -631,25 +636,23 @@ def phase_plot(Results, x_axis = None, y_axis = None, cmap = "Reds", lines = Fal
 
     for run_id, data in runs.items():
         mass_df = data['mass_g']
-        use_cumsum = any(col.endswith("_cumsum") for col in mass_df.columns)
-        suffix = "_cumsum" if use_cumsum else ""
-        
+
         exclude_cols = {'T_C', None}
-        current_phases = [
-            col.replace(suffix, "") 
-            for col in mass_df.columns 
-            if col.endswith(suffix) or (not use_cumsum and not col.endswith("_cumsum") and col not in exclude_cols)
-        ]
-        
+        current_phases = list(dict.fromkeys(
+            col.removesuffix("_cumsum")
+            for col in mass_df.columns
+            if col not in exclude_cols
+        ))
+
         # Remove liquid for now to handle it separately later
         liquid_names = ["liq1", "liquid1"]
         current_phases = [p for p in current_phases if p not in liquid_names]
-        
+
         all_unique_phases.update(current_phases)
 
         # Track earliest appearance for sorting
         for p in current_phases:
-            col = p + suffix if (use_cumsum and p + suffix in mass_df.columns) else p
+            col = _phase_mass_col(mass_df, p)
             vals = mass_df[col].values
             nz = np.flatnonzero(vals > 0)
             first_idx = nz[0] if len(nz) > 0 else np.inf
@@ -684,11 +687,8 @@ def phase_plot(Results, x_axis = None, y_axis = None, cmap = "Reds", lines = Fal
 
     # 5. Define modified makeplot that uses the MasterPhaseColors
     def makeplot(Mass, Res, title = None):
-        use_cumsum = any(col.endswith("_cumsum") for col in Mass.columns)
-        suffix = "_cumsum" if use_cumsum else ""
-
         # Identify local phases and sort them based on the Master list order
-        local_phases = [p for p in sorted_phases if (p+suffix in Mass.columns or p in Mass.columns)]
+        local_phases = [p for p in sorted_phases if (p + "_cumsum" in Mass.columns or p in Mass.columns)]
         # Special check for liquid names
         if "liq1" in Mass.columns and "liq1" not in local_phases: local_phases.append("liq1")
         if "liquid1" in Mass.columns and "liquid1" not in local_phases: local_phases.append("liquid1")
@@ -703,7 +703,7 @@ def phase_plot(Results, x_axis = None, y_axis = None, cmap = "Reds", lines = Fal
         Stop = np.zeros(len(Mass))
 
         for p in local_phases:
-            col = p + suffix if (use_cumsum and p + suffix in Mass.columns) else p
+            col = _phase_mass_col(Mass, p)
             if col not in Mass.columns: continue
             
             vals = Mass[col].values
@@ -713,7 +713,10 @@ def phase_plot(Results, x_axis = None, y_axis = None, cmap = "Reds", lines = Fal
             color = MasterPhaseColors.get(p, "grey") # Fallback to grey if not found
 
             if lines:
-                a.plot(coord, vals, '-', color = color, label = label)
+                if horizontal:
+                    a.plot(vals, coord, '-', label = label)
+                else:
+                    a.plot(coord, vals, '-', label = label)
             else:
                 if horizontal:
                     a.fill_betweenx(coord, Stop, Stop + vals, color=color, alpha=0.75, lw=0, label=label)
@@ -1142,3 +1145,53 @@ def _draw_stack(ax, x_vals: np.ndarray, mass_df,
     ax.grid(True, alpha=0.2)
 
 
+from matplotlib import colors
+
+REE = ["La", "Ce", "Pr", "Nd", "Pm", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb", "Lu"]
+
+# CI chondrite, McDonough & Sun (1995), ppm
+CI_MS95 = {"La": 0.237, "Ce": 0.613, "Pr": 0.0928, "Nd": 0.457, "Sm": 0.148,
+           "Eu": 0.0563, "Gd": 0.199, "Tb": 0.0361, "Dy": 0.246, "Ho": 0.0546,
+           "Er": 0.160, "Tm": 0.0247, "Yb": 0.161, "Lu": 0.0246}
+
+
+def plot_ree(df, rows=None, every=1, chondrite=CI_MS95, color_by=None,
+             cbar_label="Step", cmap="Blues", ax=None, **line_kw):
+    """Chondrite-normalised REE diagram, one line per row of `df`."""
+    els = [e for e in REE if e in df.columns and e in chondrite]
+    data = df[els] if rows is None else df.loc[rows, els]
+    data = data.iloc[::every].replace([np.inf, -np.inf], np.nan)
+    data = data[(data > 0).any(axis=1)]            # drop empty / all-NaN rows
+    if data.empty:
+        raise ValueError("No rows with positive REE concentrations to plot.")
+    norm = data.div(pd.Series(chondrite)[els], axis=1)
+    x = [REE.index(e) for e in els]
+
+    if ax is None:
+        _, ax = plt.subplots(figsize=(6.5, 4.5))
+
+    # sequential colour, trimmed so the lightest lines stay visible
+    base = plt.get_cmap(cmap)
+    seq = colors.LinearSegmentedColormap.from_list("seq", base(np.linspace(0.35, 1.0, 256)))
+    vals = (color_by.loc[norm.index] if color_by is not None
+            else pd.Series(norm.index, index=norm.index)).astype(float)
+    cnorm = colors.Normalize(vals.min(), vals.max() if vals.max() > vals.min() else vals.min() + 1)
+
+    kw = {"lw": 1.5, "marker": "o", "ms": 3} | line_kw
+    for idx, row in norm.iterrows():
+        y = row.where(row > 0)                     # zeros can't go on a log axis
+        ax.plot(x, y.values, color=seq(cnorm(vals[idx])), **kw)
+
+    ax.set_yscale("log")
+    ax.set_xticks(range(len(REE)), REE)
+    ax.set_xlim(-0.5, len(REE) - 0.5)
+    ax.set_ylabel("Sample / CI chondrite")
+    ax.grid(True, which="major", color="0.9", lw=0.6)
+    ax.set_axisbelow(True)
+    for s in ("top", "right"):
+        ax.spines[s].set_visible(False)
+
+    if len(norm) > 1:
+        sm = plt.cm.ScalarMappable(norm=cnorm, cmap=seq)
+        ax.figure.colorbar(sm, ax=ax, label=cbar_label, pad=0.02)
+    return ax

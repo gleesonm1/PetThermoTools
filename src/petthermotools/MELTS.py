@@ -9,26 +9,19 @@ from petthermotools.GenFuncs import estimate_t
 from petthermotools.GenFuncs import _quiet_engine_output
 from petthermotools.GenFuncs import _permanently_quiet_engine_output
 
-def equilibrate_MELTS(Model = None, P_bar = None, T_C = None, comp = None, 
+def equilibrate_MELTS(Model = None, P_bar = None, T_C = None, comp = None,
                       fO2_buffer = None, fO2_offset = None, Suppress = None, Suppress_except=None,
-                      trail = None, melts = None):
+                      trail = None, melts = None, Affinity = True, skip_bulk_update = False):
     Results = {}
-    Affinity = {}
+    AffinityOut = {}
 
 
 
     if trail is not None:
         trail = False
 
-    if comp is None:
+    if comp is None and not skip_bulk_update:
         raise Exception("No composition specified")
-    else:
-        if type(comp) == list:
-            bulk = comp.copy()
-        else:
-            bulk = [comp['SiO2_Liq'], comp['TiO2_Liq'], comp['Al2O3_Liq'], comp['Fe3Fet_Liq']*((159.69/2)/71.844)*comp['FeOt_Liq'], comp['Cr2O3_Liq'], (1 - comp['Fe3Fet_Liq'])*comp['FeOt_Liq'], comp['MnO_Liq'], comp['MgO_Liq'], 0.0, 0.0, comp['CaO_Liq'], comp['Na2O_Liq'], comp['K2O_Liq'], comp['P2O5_Liq'], comp['H2O_Liq'], comp['CO2_Liq'], 0.0, 0.0, 0.0]
-
-    bulk = list(100*np.array(bulk)/np.sum(bulk))
 
     if melts is None:
         from meltsdynamic import MELTSdynamic
@@ -41,13 +34,36 @@ def equilibrate_MELTS(Model = None, P_bar = None, T_C = None, comp = None,
         elif Model == "MELTSv1.2.0":
             melts = MELTSdynamic(4)
 
-    melts.engine.setBulkComposition(bulk)
+    # melts = melts.addNodeAfter()
+
+    if not skip_bulk_update:
+        # skip_bulk_update=True means the caller (currently only
+        # _equilibrate_task_v2's same_bulk option) has already set this
+        # exact composition on an ancestor node that `melts` was hopped
+        # from via addNodeAfter() -- composition is inherited by the hop,
+        # so re-setting it here would be redundant, not merely skippable.
+        # Added for equilibrate_multi_v2's `same_bulk` option (see its
+        # docstring and MAINTENANCE_NOTES.md 2026-10-20); every other
+        # caller is unaffected (skip_bulk_update defaults to False).
+        if type(comp) == list:
+            bulk = comp.copy()
+        else:
+            bulk = [comp['SiO2_Liq'], comp['TiO2_Liq'], comp['Al2O3_Liq'], comp['Fe3Fet_Liq']*((159.69/2)/71.844)*comp['FeOt_Liq'], comp['Cr2O3_Liq'], (1 - comp['Fe3Fet_Liq'])*comp['FeOt_Liq'], comp['MnO_Liq'], comp['MgO_Liq'], 0.0, 0.0, comp['CaO_Liq'], comp['Na2O_Liq'], comp['K2O_Liq'], comp['P2O5_Liq'], comp['H2O_Liq'], comp['CO2_Liq'], 0.0, 0.0, 0.0]
+        bulk = list(100*np.array(bulk)/np.sum(bulk))
+        melts.engine.setBulkComposition(bulk)
+
     melts.engine.pressure = P_bar
     melts.engine.temperature = T_C
 
     if Suppress is None:
         melts.engine.setSystemProperties("Suppress", "rutile")
         melts.engine.setSystemProperties("Suppress", "tridymite")
+        
+        # melts.engine.temperature = T_C + 500
+        # melts.engine.calcSaturationState()
+
+        # melts = melts.addNodeAfter()
+        # melts.engine.temperature = T_C
     else:
         if Suppress == "All":
             melts.engine.pressure = P_bar # np.random.normal(P_bar, P_bar/10)
@@ -90,10 +106,10 @@ def equilibrate_MELTS(Model = None, P_bar = None, T_C = None, comp = None,
         melts.engine.calcEquilibriumState(1,0)
     except:
         if trail is not None:
-            return Results, Affinity, trail
+            return Results, AffinityOut, trail
         else:
-            return Results, Affinity
-    
+            return Results, AffinityOut
+
     if melts.engine.getProperty('mass', 'liquid1') > 0.0:
         PhaseList = ['liquid1'] + melts.engine.solidNames
     else:
@@ -149,15 +165,22 @@ def equilibrate_MELTS(Model = None, P_bar = None, T_C = None, comp = None,
         #         thermodynamics[idx] = melts.engine.getProperty(i, phase, j)
         #         idx = idx + 1
     
-    PhaseList = melts.engine.calcSaturationState()
-    Affinity_raw = melts.engine.getProperty('affinity', PhaseList)
-    Affinity = {Phase: float_value for Phase, float_value in zip(PhaseList, Affinity_raw)}
+    if Affinity:
+        # No addNodeAfter() here (removed 2026-10-14): with max_tasks_per_worker=1 the
+        # only caller ever uses, this node is never reused by a later call, so there's
+        # nothing to protect by branching to a fresh one first -- it was pure overhead.
+        # Skippable entirely for a batch row (equilibrate_multi passes Affinity=(n==1)):
+        # the final Output only ever attaches this for a single-row call anyway, so
+        # computing it for every row in a batch was wasted work.
+        AffinityPhaseList = melts.engine.calcSaturationState()
+        Affinity_raw = melts.engine.getProperty('affinity', AffinityPhaseList)
+        AffinityOut = {Phase: float_value for Phase, float_value in zip(AffinityPhaseList, Affinity_raw)}
     # Results['Affinity'] = pd.DataFrame(Affinity)
 
     if trail is not None:
-        return Results, Affinity, trail
+        return Results, AffinityOut, trail
     else:
-        return Results, Affinity
+        return Results, AffinityOut
 
 def findCO2_MELTS(P_bar = None, Model = None, T_C = None, comp = None, melts = None, fO2_buffer = None, fO2_offset = None, Step = None):
 
@@ -457,6 +480,19 @@ def findLiq_MELTS(P_bar = None, Model = None, T_C_init = None, comp = None, melt
         else:
             Results[j] = melts.engine.getProperty('dispComposition', 'liquid1', j)
 
+    # Fluid composition at the same state as T_Liq_C and the melt composition above.
+    # Only added on request, so every other caller gets exactly the same dict as before.
+    if xH2O:
+        if 'fluid1' in PhaseList:
+            H2O_fl = melts.engine.getProperty('dispComposition', 'fluid1', 'H2O')
+            CO2_fl = melts.engine.getProperty('dispComposition', 'fluid1', 'CO2')
+            Results['X_H2O'] = (H2O_fl/18.015)/(H2O_fl/18.015 + CO2_fl/44.01)
+            Results['X_CO2'] = 1 - Results['X_H2O']
+        elif 'water1' in PhaseList:      # MELTSv1.0.2: the fluid is pure H2O
+            Results['X_H2O'], Results['X_CO2'] = 1.0, 0.0
+        else:                            # not fluid saturated
+            Results['X_H2O'], Results['X_CO2'] = np.nan, np.nan
+
     if Affinity is True:
         PhaseList = melts.engine.calcSaturationState()
         Affinity_raw = melts.engine.getProperty('affinity', PhaseList)
@@ -729,7 +765,8 @@ def path_MELTS(Model = None, comp = None, Frac_solid = None, Frac_fluid = None, 
                isenthalpic = None, isentropic = None, isochoric = None, find_liquidus = False, 
                fO2_buffer = None, fO2_offset = None, fluid_sat = False, Crystallinity_limit = None, 
                Suppress = ['rutile', 'tridymite'], Suppress_except=False, phases=None, trail = None, melts = None,
-               thermo_prop = False, shared_dict = None, index = None, q = None):
+               thermo_prop = False, shared_dict = None, index = None, q = None, MgO_limit = None,
+               stop_info = None):
     '''
     Perform a single  calculation in MELTS. WARNING! Running this function directly from the command land/jupyter notebook will initiate the MELTS C library in the main python process. Once this has been initiated the MELTS C library cannot be re-loaded and failures during the calculation will likely cause a terminal error to occur.
 
@@ -1166,6 +1203,9 @@ def path_MELTS(Model = None, comp = None, Frac_solid = None, Frac_fluid = None, 
 
             # 4. Check the limit (and protect against division by zero)
             if Total_volume > 0 and (Volume / Total_volume) > Crystallinity_limit:
+                if stop_info is not None:
+                    stop_info['complete'] = True
+                    stop_info['reason'] = 'Crystallinity_limit'
                 break
 
         if phases is not None:
@@ -1175,7 +1215,22 @@ def path_MELTS(Model = None, comp = None, Frac_solid = None, Frac_fluid = None, 
                     ll = ll + 1
             
             if ll == len(phases):
+                if stop_info is not None:
+                    stop_info['complete'] = True
+                    stop_info['reason'] = 'phases'
                 break
+
+        if MgO_limit is not None:
+            if 'liquid1' not in Results[i] or melts.engine.getProperty('dispComposition', 'liquid1', 'MgO') < MgO_limit:
+                if stop_info is not None:
+                    stop_info['complete'] = True
+                    stop_info['reason'] = 'MgO_limit'
+                break
+
+        # every other exit from this loop (engine exception, convergence status) is a failure
+        if i == length - 1 and stop_info is not None:
+            stop_info['complete'] = True
+            stop_info['reason'] = 'end'
 
         if i != length - 1:
             try:
@@ -1405,9 +1460,9 @@ def findSatPressure_MELTS(Model = None, T_C_init = None, T_fixed_C = None, P_bar
                     else:
                         P_bar = P_bar*1.5
 
-                    melts.engine.pressure = P_bar
                     try:
                         melts = melts.addNodeAfter()
+                        melts.engine.pressure = P_bar
                         melts.engine.calcEquilibriumState(1,0)
                     except:
                         if trial is not None:
@@ -1424,9 +1479,9 @@ def findSatPressure_MELTS(Model = None, T_C_init = None, T_fixed_C = None, P_bar
                 while len(melts.engine.solidNames) == 0:
                     P_high = P_bar
                     P_bar = P_bar/2
-                    melts.engine.pressure = P_bar
                     try:
                         melts = melts.addNodeAfter()
+                        melts.engine.pressure = P_bar
                         melts.engine.calcEquilibriumState(1,0)
                     except:
                         if trial is not None:
@@ -1441,9 +1496,9 @@ def findSatPressure_MELTS(Model = None, T_C_init = None, T_fixed_C = None, P_bar
 
         for i in range(5):
             P_bar = P_low + (P_high - P_low)/2
-            melts.engine.pressure = P_bar
             try:
                 melts = melts.addNodeAfter()
+                melts.engine.pressure = P_bar
                 melts.engine.calcEquilibriumState(1,0)
             except:
                 if trial is not None:
@@ -1496,8 +1551,9 @@ def findSatPressure_MELTS(Model = None, T_C_init = None, T_fixed_C = None, P_bar
     else:    
         try:
             T_C_init = estimate_t(comp = comp, P_bar = P_bar) + 60.0
-            Liq_Results = findLiq_MELTS(Model = Model, P_bar = P_bar, comp = bulk, melts = melts, 
-                                        fO2_buffer = fO2_buffer, fO2_offset = fO2_offset, T_C_init = T_C_init, Step = np.array([5,1]))
+            Liq_Results = findLiq_MELTS(Model = Model, P_bar = P_bar, comp = bulk, melts = melts,
+                                        fO2_buffer = fO2_buffer, fO2_offset = fO2_offset, T_C_init = T_C_init, Step = np.array([5,1]),
+                                        xH2O = True)
         except:
             if trial is not None:
                 out = {'SiO2_Liq': 0.0, 'TiO2_Liq': 0.0, 'Al2O3_Liq': 0.0, 'FeOt_Liq': 0.0, 'MnO_Liq': 0.0, 'MgO_Liq': 0.0, 'CaO_Liq': 0.0, 'Na2O_Liq': 0.0, 'K2O_Liq': 0.0, 'P2O5_Liq': 0.0, 'H2O_Liq': 0.0, 'CO2_Liq': 0.0, 'Fe3Fet_Liq': 0.0, 'P_bar': 0.0, 'T_Liq_C': 0.0, 'X_H2O': 0.0, 'X_CO2': 0.0}
@@ -1519,8 +1575,9 @@ def findSatPressure_MELTS(Model = None, T_C_init = None, T_fixed_C = None, P_bar
                     P_bar = P_bar*1.6
 
                 try:
-                    Liq_Results = findLiq_MELTS(Model = Model, P_bar = P_bar, comp = bulk, melts = melts, 
-                                            fO2_buffer = fO2_buffer, fO2_offset = fO2_offset, T_C_init = Liq_Results['T_Liq_C'], Step = np.array([5,1]))
+                    Liq_Results = findLiq_MELTS(Model = Model, P_bar = P_bar, comp = bulk, melts = melts,
+                                            fO2_buffer = fO2_buffer, fO2_offset = fO2_offset, T_C_init = Liq_Results['T_Liq_C'], Step = np.array([5,1]),
+                                            xH2O = True)
                 except:
                     if trial is not None:
                         out = {'SiO2_Liq': 0.0, 'TiO2_Liq': 0.0, 'Al2O3_Liq': 0.0, 'FeOt_Liq': 0.0, 'MnO_Liq': 0.0, 'MgO_Liq': 0.0, 'CaO_Liq': 0.0, 'Na2O_Liq': 0.0, 'K2O_Liq': 0.0, 'P2O5_Liq': 0.0, 'H2O_Liq': 0.0, 'CO2_Liq': 0.0, 'Fe3Fet_Liq': 0.0, 'P_bar': 0.0, 'T_Liq_C': 0.0, 'X_H2O': 0.0, 'X_CO2': 0.0}
@@ -1546,8 +1603,9 @@ def findSatPressure_MELTS(Model = None, T_C_init = None, T_fixed_C = None, P_bar
                 P_high = P_bar
                 P_bar = P_bar/2
                 try:
-                    Liq_Results = findLiq_MELTS(Model = Model, P_bar = P_bar, comp = bulk, melts = melts, 
-                                        fO2_buffer = fO2_buffer, fO2_offset = fO2_offset, T_C_init = Liq_Results['T_Liq_C'], Step = np.array([5,1]))
+                    Liq_Results = findLiq_MELTS(Model = Model, P_bar = P_bar, comp = bulk, melts = melts,
+                                        fO2_buffer = fO2_buffer, fO2_offset = fO2_offset, T_C_init = Liq_Results['T_Liq_C'], Step = np.array([5,1]),
+                                        xH2O = True)
                 except:
                     if trial is not None:
                         out = {'SiO2_Liq': 0.0, 'TiO2_Liq': 0.0, 'Al2O3_Liq': 0.0, 'FeOt_Liq': 0.0, 'MnO_Liq': 0.0, 'MgO_Liq': 0.0, 'CaO_Liq': 0.0, 'Na2O_Liq': 0.0, 'K2O_Liq': 0.0, 'P2O5_Liq': 0.0, 'H2O_Liq': 0.0, 'CO2_Liq': 0.0, 'Fe3Fet_Liq': 0.0, 'P_bar': 0.0, 'T_Liq_C': 0.0, 'X_H2O': 0.0, 'X_CO2': 0.0}
@@ -1573,8 +1631,9 @@ def findSatPressure_MELTS(Model = None, T_C_init = None, T_fixed_C = None, P_bar
             P_new = P_low + (P_high - P_low)/2
 
             try:
-                Liq_Results = findLiq_MELTS(Model = Model, P_bar = P_new, comp = bulk, melts = melts, 
-                                        fO2_buffer = fO2_buffer, fO2_offset = fO2_offset, T_C_init = Liq_Results['T_Liq_C'], Step = np.array([3,1]))
+                Liq_Results = findLiq_MELTS(Model = Model, P_bar = P_new, comp = bulk, melts = melts,
+                                        fO2_buffer = fO2_buffer, fO2_offset = fO2_offset, T_C_init = Liq_Results['T_Liq_C'], Step = np.array([3,1]),
+                                        xH2O = True)
             except:
                 if trial is not None:
                     out = {'SiO2_Liq': 0.0, 'TiO2_Liq': 0.0, 'Al2O3_Liq': 0.0, 'FeOt_Liq': 0.0, 'MnO_Liq': 0.0, 'MgO_Liq': 0.0, 'CaO_Liq': 0.0, 'Na2O_Liq': 0.0, 'K2O_Liq': 0.0, 'P2O5_Liq': 0.0, 'H2O_Liq': 0.0, 'CO2_Liq': 0.0, 'Fe3Fet_Liq': 0.0, 'P_bar': 0.0, 'T_Liq_C': 0.0, 'X_H2O': 0.0, 'X_CO2': 0.0}
@@ -1600,52 +1659,25 @@ def findSatPressure_MELTS(Model = None, T_C_init = None, T_fixed_C = None, P_bar
             if P_high/P_low < 1.01:
                 break
 
-        # P_bar = round((P_high+P_low)/2)
-        # try:
-        #     if Liq_Results['fluid_saturated'] == "No"
-        try:
-            # melts = melts.addNodeAfter()
-            # eq_low = equilibrate_MELTS(Model = Model, P_bar = P_low, comp = bulk, melts = melts, 
-            #                                 fO2_buffer = fO2_buffer, fO2_offset = fO2_offset, 
-            #                                 T_C = Liq_Results['T_Liq_C'])
-            
-            # xH2O = (eq_low['fluid1']['H2O']/18.015)/(eq_low['fluid1']['H2O']/18.015+eq_low['fluid1']['H2O']/44.01)
-            
-            out = {'SiO2_Liq': Liq_low['SiO2'], 
-                'TiO2_Liq': Liq_low['TiO2'],
-                'Al2O3_Liq': Liq_low['Al2O3'], 
-                'FeOt_Liq': Liq_low['FeO'] + 71.844/(159.69/2)*Liq_low['Fe2O3'], 
-                'MnO_Liq': Liq_low['MnO'], 
-                'MgO_Liq': Liq_low['MgO'], 
-                'CaO_Liq': Liq_low['CaO'],
-                'Na2O_Liq': Liq_low['Na2O'], 
-                'K2O_Liq': Liq_low['K2O'], 
-                'P2O5_Liq': Liq_low['P2O5'], 
-                'H2O_Liq': Liq_low['H2O'], 
-                'CO2_Liq': Liq_low['CO2'], 
-                'Fe3Fet_Liq': (71.844/(159.69/2)*Liq_low['Fe2O3'])/(Liq_low['FeO'] + 71.844/(159.69/2)*Liq_low['Fe2O3']), 
-                'P_bar': P_low, 
-                'T_Liq_C': Liq_low['T_Liq_C'],
-                'X_H2O': np.nan,
-                'X_CO2': np.nan}
-        except:              
-            out = {'SiO2_Liq': Liq_low['SiO2'], 
-                'TiO2_Liq': Liq_low['TiO2'],
-                'Al2O3_Liq': Liq_low['Al2O3'], 
-                'FeOt_Liq': Liq_low['FeO'] + 71.844/(159.69/2)*Liq_low['Fe2O3'], 
-                'MnO_Liq': Liq_low['MnO'], 
-                'MgO_Liq': Liq_low['MgO'], 
-                'CaO_Liq': Liq_low['CaO'],
-                'Na2O_Liq': Liq_low['Na2O'], 
-                'K2O_Liq': Liq_low['K2O'], 
-                'P2O5_Liq': Liq_low['P2O5'], 
-                'H2O_Liq': Liq_low['H2O'], 
-                'CO2_Liq': Liq_low['CO2'], 
-                'Fe3Fet_Liq': (71.844/(159.69/2)*Liq_low['Fe2O3'])/(Liq_low['FeO'] + 71.844/(159.69/2)*Liq_low['Fe2O3']), 
-                'P_bar': P_low, 
-                'T_Liq_C': Liq_low['T_Liq_C'],
-                'X_H2O': np.nan,
-                'X_CO2': np.nan}
+        # Liq_low is the last fluid-saturated liquidus result, so P_bar, T_Liq_C, the melt and the
+        # fluid composition (X_H2O, X_CO2, from findLiq_MELTS(xH2O=True)) all describe the same state
+        out = {'SiO2_Liq': Liq_low['SiO2'],
+            'TiO2_Liq': Liq_low['TiO2'],
+            'Al2O3_Liq': Liq_low['Al2O3'],
+            'FeOt_Liq': Liq_low['FeO'] + 71.844/(159.69/2)*Liq_low['Fe2O3'],
+            'MnO_Liq': Liq_low['MnO'],
+            'MgO_Liq': Liq_low['MgO'],
+            'CaO_Liq': Liq_low['CaO'],
+            'Na2O_Liq': Liq_low['Na2O'],
+            'K2O_Liq': Liq_low['K2O'],
+            'P2O5_Liq': Liq_low['P2O5'],
+            'H2O_Liq': Liq_low['H2O'],
+            'CO2_Liq': Liq_low['CO2'],
+            'Fe3Fet_Liq': (71.844/(159.69/2)*Liq_low['Fe2O3'])/(Liq_low['FeO'] + 71.844/(159.69/2)*Liq_low['Fe2O3']),
+            'P_bar': P_low,
+            'T_Liq_C': Liq_low['T_Liq_C'],
+            'X_H2O': Liq_low.get('X_H2O', np.nan),
+            'X_CO2': Liq_low.get('X_CO2', np.nan)}
 
     if trial is not None:
         trial = True
@@ -1738,6 +1770,9 @@ def AdiabaticDecompressionMelting_MELTS(Model = None, comp = None, Tp_C = None, 
     Results['Conditions'] = pd.DataFrame(data = np.zeros((len(P), 8)), columns = ['temperature', 'pressure', 'h', 's', 'v', 'mass', 'dvdp', 'logfO2'])
     properties = ['g', 'h', 's', 'v', 'cp', 'dcpdt', 'dvdt', 'dpdt', 'd2vdt2', 'd2vdtdp', 'd2vdp2', 'molwt', 'rho', 'mass']
     
+    if Frac:
+        melts.engine.setSystemProperties("Mode", "Fractionate Liquids")
+
     for k in range(len(P)):
         if k != 0:
             melts = melts.addNodeAfter()
@@ -1747,6 +1782,9 @@ def AdiabaticDecompressionMelting_MELTS(Model = None, comp = None, Tp_C = None, 
             T = T_start_C
 
             try:
+                # if Frac:
+                #     melts.engine.calcEquilibriumState(1,1)
+                #     melts = melts.addNodeAfter()
                 melts.engine.calcEquilibriumState(1,0)
                 s = melts.engine.getProperty('s','bulk')
             except:
@@ -1785,6 +1823,16 @@ def AdiabaticDecompressionMelting_MELTS(Model = None, comp = None, Tp_C = None, 
                 if n > 32:
                     break
 
+            # if Frac:
+            #     try:
+            #         melts.engine.calcEquilibriumState(1,1)
+            #         melts = melts.addNodeAfter()
+            #         melts.engine.calcEquilibriumState(1,0)
+            #         s = melts.engine.getProperty('s','bulk')
+            #     except:
+            #         return Results
+        
+
             T = T_next
             
         for R in Results['Conditions']:
@@ -1820,6 +1868,15 @@ def AdiabaticDecompressionMelting_MELTS(Model = None, comp = None, Tp_C = None, 
 
                 for pr in Results[phase + '_prop']:
                     Results[phase + '_prop'].loc[k,pr] = melts.engine.getProperty(pr, phase)
+
+        if Frac:
+            try:
+                melts.engine.calcEquilibriumState(1,1)
+                melts = melts.addNodeAfter()
+                melts.engine.calcEquilibriumState(1,0)
+                s = melts.engine.getProperty('s','bulk')
+            except:
+                return Results
         
         # if k == 0:
         #     s = melts.engine.getProperty('s','bulk')

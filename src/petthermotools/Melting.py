@@ -5,6 +5,7 @@ from petthermotools.GenFuncs import *
 from petthermotools.GenFuncs import _ensure_julia_ready
 from petthermotools.GenFuncs import _quiet_engine_output
 from petthermotools.GenFuncs import _permanently_quiet_engine_output
+from petthermotools.GenFuncs import _reset_comp_index
 from petthermotools.core_config import MAX_WORKERS, resolve_cores
 from petthermotools.Plotting import *
 from petthermotools.MELTS import *
@@ -96,6 +97,9 @@ def AdiabaticDecompressionMelting(cores = MAX_WORKERS,
     """
     cores = resolve_cores(cores)
 
+    if Frac and "MELTS" not in Model:
+        print('Fractional melting not yet enabled for the MAGEMin calculations.')
+
     Tp_C        = to_float(Tp_C)
     Tp_C        = check_array(Tp_C)
     T_start_C        = to_float(T_start_C)
@@ -133,6 +137,7 @@ def AdiabaticDecompressionMelting(cores = MAX_WORKERS,
 
     if bulk is not None and comp_lith_1 is None:
         comp_lith_1 = bulk
+    comp_lith_1 = _reset_comp_index(comp_lith_1)
 
     if T_start_C is not None:
         Tp_C = None
@@ -238,12 +243,25 @@ def AdiabaticDecompressionMelting(cores = MAX_WORKERS,
             if len(ret) > 0:
                 Results, index = ret
                 if Model != "pyMelt":
-                    Results = stich(Results, Model = Model)
+                    Results = stich(Results, Model = Model, Frac_liquid=Frac)
+
+                    if Frac:
+                        def _add_F(res):
+                            F = res['mass_g']['liquid1_cumsum']/res['mass_g'].loc[0].sum()
+                            res['All'] = res['All'].drop(columns='F', errors='ignore')
+                            res['All'].insert(2, 'F', F)
+
+                        if 'All' in Results.keys():
+                            _add_F(Results)
+                        else:
+                            for r in Results.keys():
+                                _add_F(Results[r])
+
 
                     # make mass relative to 1 at the start of the model
-                    Tot = Results['mass_g'].sum(axis = 1)[0]
-                    Results['mass_frac'] = Results['mass_g']/Tot
-                    Results['All'].loc[:,Results['All'].columns.str.contains('mass_g_')] = Results['All'].loc[:,Results['All'].columns.str.contains('mass_g_')]/Tot
+                    # Tot = Results['mass_g'].sum(axis = 1)[0]
+                    # Results['mass_frac'] = Results['mass_g']/Tot
+                    # Results['All'].loc[:,Results['All'].columns.str.contains('mass_g_')] = Results['All'].loc[:,Results['All'].columns.str.contains('mass_g_')]/Tot
                 return Results
             else:
                 Results = {}
@@ -286,9 +304,9 @@ def AdiabaticDecompressionMelting(cores = MAX_WORKERS,
             Results = stich(Results, Model = Model)
 
             # make mass relative to 1 at the start of the model
-            Tot = Results['mass_g'].sum(axis = 1)[0]
-            Results['mass_frac'] = Results['mass_g']/Tot
-            Results['All'].loc[:,Results['All'].columns.str.contains('mass_g_')] = Results['All'].loc[:,Results['All'].columns.str.contains('mass_g_')]/Tot
+            # Tot = Results['mass_g'].sum(axis = 1)[0]
+            # Results['mass_frac'] = Results['mass_g']/Tot
+            # Results['All'].loc[:,Results['All'].columns.str.contains('mass_g_')] = Results['All'].loc[:,Results['All'].columns.str.contains('mass_g_')]/Tot
 
     return Results
 
@@ -343,7 +361,7 @@ def AdiabaticMelt(q, index, *, Model = None, comp_1 = None, comp_2 = None, comp_
                 _permanently_quiet_engine_output()   # one-way; see that function's own docstring
             Results = AdiabaticDecompressionMelting_MELTS(Model = Model, comp = comp_1, T_start_C = T_start_C, Tp_C = Tp_C, Tp_Method = Tp_Method,
                                                       P_path_bar = P_path_bar, P_start_bar = P_start_bar, P_end_bar = P_end_bar, dp_bar = dp_bar,
-                                                      fO2_buffer = fO2_buffer, fO2_offset = fO2_offset, s = s)
+                                                      fO2_buffer = fO2_buffer, fO2_offset = fO2_offset, s = s, Frac = Frac)
             q.put([Results, index])
         except:
             q.put([])

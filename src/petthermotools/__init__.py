@@ -15,6 +15,7 @@ import matplotlib.pyplot as plt
 # import glob
 from subprocess import Popen, PIPE
 from os import path
+import platform
 
 # import importlib.util
 
@@ -43,7 +44,17 @@ except (ImportError, ModuleNotFoundError) as e:
     warnings.warn(f"Failed to import MELTSdynamic: {e}. \nUse `import sys; sys.path.append(r'path_to_alphaMELTS_4_python')` to add the alphaMELTS for Python files to the Python path.")
 
 if _IS_MAIN_PROCESS:
-    print("If using the Green et al. (2025) or Weller et al. (2024) thermodynamic models please run `ptt.activate_petthermotools_env()` prior to any calculations.")
+    system = platform.system()
+    if system != "Windows":
+        print("If you are planning on using the Green et al. (2025) or Weller et al. (2024) thermodynamic models through MAGEMin for crystallization, melting, or phase diagram calculations\n" \
+        "you will need to run `ptt.activate_petthermotools_env()` at the start of each notebook, prior to any calculations, every time you restart the kernel. \n" \
+        "This step establishes the python-julia connection and sets up the julia workers. Expect it to take about 20-40s on most machines.")
+    else:
+        print("If you are planning on using the Green et al. (2025) or Weller et al. (2024) thermodynamic models through MAGEMin for crystallization, melting, or phase diagram calculations \n" \
+        "you will need to run `ptt.activate_petthermotools_env()` at the start of each notebook, prior to any calculations, every time you restart the kernel. \n" \
+        "This step establishes the python-julia connection and sets up the julia workers. Expect it to take about 20-40s on most machines. \n" \
+        "NOTE - once `ptt.activate_petthermotools_env()` has been run you WILL NOT be able to run any calculations with the MELTS models. It is my recommendation that Windows \n" \
+        "users run the MAGEMin models in one notebook and the MELTS models in another notebook. I'm actively working to try and find a way around this.")
 
 # test installation script
 from petthermotools.Installation import *
@@ -73,8 +84,10 @@ from petthermotools.MELTS import *
 from petthermotools.Compositions import *
 # Compsitions saved for use in petthermotools
 from petthermotools.Methods import *
-# # import trace element engine
-# from petthermotools.trace_engine.partition_standards import *
+# Trace element engine (beta): everything is available as ptt.te.<name>; the main user functions are also ptt.<name>
+from petthermotools.trace_engine import trace_engine as te
+from petthermotools.trace_engine.trace_engine import (calc_trace_conc, show_trace_models, show_trace_citations,
+    PxTraceElementCalculator, OlTraceElementCalculator, GrtTraceElementCalculator, calc_accumulated_melt)
 
 # ── nGibbs neural-network emulator registry ──────────────────────────────────
 # Instantiated once in nGibbs_bridge.py and imported here so users can

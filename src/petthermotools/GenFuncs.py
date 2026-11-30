@@ -30,30 +30,63 @@ def _quiet_engine_output():
     traceback (printed via fd 2 by the normal Python/multiprocessing machinery) is never silently
     lost -- only the engine's own writes, made *inside* this block, are discarded.
 
-    sys.stdout/sys.stderr are swapped for a devnull text stream too: in a real Windows console
-    they are _WindowsConsoleIO objects that write through fd 1/2 with WriteConsoleW, which fails
-    on the null device ("OSError: [WinError 1] Incorrect function") at the first Python print.
+    A Python-level sys.stdout/sys.stderr that writes straight to fd 1/2 is swapped for the null
+    device too (see _swap_std_streams_to_devnull); one that does not, such as ipykernel's OutStream
+    in a notebook, is left alone, so Python prints inside the block still reach the notebook.
     """
-    sys.stdout.flush()
-    sys.stderr.flush()
+    _flush_std_streams()
     saved = {fd: os.dup(fd) for fd in (1, 2)}
-    saved_streams = sys.stdout, sys.stderr
+    saved_streams = (sys.stdout, sys.stderr)
     devnull = os.open(os.devnull, os.O_WRONLY)
-    devnull_text = open(os.devnull, "w")
+    null_streams = []
     try:
         os.dup2(devnull, 1)
         os.dup2(devnull, 2)
-        sys.stdout = sys.stderr = devnull_text
+        null_streams = _swap_std_streams_to_devnull(only_fd_backed=True)
         yield
     finally:
+        _flush_std_streams()
         sys.stdout, sys.stderr = saved_streams
-        sys.stdout.flush()
-        sys.stderr.flush()
+        for stream in null_streams:
+            stream.close()
         for fd, dup in saved.items():
             os.dup2(dup, fd)
             os.close(dup)
         os.close(devnull)
-        devnull_text.close()
+
+
+def _flush_std_streams():
+    # sys.stdout/sys.stderr can be None, e.g. in a Windows worker started without a console
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            stream.flush()
+
+
+def _writes_to_fd(stream, fd):
+    # True for a terminal or Windows console stream on that fd; False for streams that send
+    # output elsewhere (ipykernel's OutStream, StringIO) or have no fd at all
+    try:
+        return stream is not None and stream.fileno() == fd
+    except (AttributeError, OSError, ValueError):   # io.UnsupportedOperation is OSError + ValueError
+        return False
+
+
+def _swap_std_streams_to_devnull(only_fd_backed):
+    """Point sys.stdout/sys.stderr at the null device, after fd 1/2 have been redirected there.
+
+    Redirecting the fds alone is not enough on Windows: when a process shares a console, Python's
+    sys.stdout is a console stream that writes with WriteConsoleW to whatever handle fd 1 now refers
+    to, and the NUL device rejects that with "OSError: [WinError 1] Incorrect function". In a
+    worker that broke every MELTS calculation at MELTSdynamic()'s own start-up print (see
+    MAINTENANCE_NOTES.md 2026-11-08). The null file is opened as UTF-8 so any character can be
+    printed to it, whatever the platform's default encoding.
+    """
+    opened = []
+    for name, fd in (("stdout", 1), ("stderr", 2)):
+        if not only_fd_backed or _writes_to_fd(getattr(sys, name), fd):
+            opened.append(open(os.devnull, "w", encoding="utf-8"))
+            setattr(sys, name, opened[-1])
+    return opened
 
 
 _quiet_redirect_done = False   # see _permanently_quiet_engine_output below; one flag per
@@ -87,16 +120,14 @@ def _permanently_quiet_engine_output():
     global _quiet_redirect_done
     if _quiet_redirect_done:
         return
-    sys.stdout.flush()
-    sys.stderr.flush()
+    _flush_std_streams()
     devnull = os.open(os.devnull, os.O_WRONLY)
     os.dup2(devnull, 1)
     os.dup2(devnull, 2)
     os.close(devnull)
-    # In a real Windows console sys.stdout/sys.stderr are _WindowsConsoleIO, which cannot write to
-    # the null device now behind fd 1/2 (OSError: [WinError 1] at the first Python print, e.g.
-    # MELTSdynamic's own banner, which killed every worker). Point them at devnull as well.
-    sys.stdout = sys.stderr = open(os.devnull, "w")
+    # Worker errors reach the parent through the result queue (mp_utils), not stderr, so nothing
+    # is lost by swapping both streams unconditionally here
+    _swap_std_streams_to_devnull(only_fd_backed=False)
     _quiet_redirect_done = True
 
 
@@ -275,24 +306,56 @@ def calculate_retained_masses(
     mass_df = mass_df.loc[:,~mass_df.columns.str.contains('_cumsum')]
     phase_dict = results.copy()
 
-    retained_mass_df = pd.DataFrame(
-        0.0, index=mass_df.index[:-1], columns=mass_df.columns
-    )
-    retention_fraction_df = pd.DataFrame(
-        0.0, index=mass_df.index[:-1], columns=mass_df.columns
-    )
+    n_steps_minus_1 = len(mass_df) - 1
+    mass_cols = {c: i for i, c in enumerate(mass_df.columns)}
+    # mass_df's own values read once as a plain array -- `.loc[t, p]`
+    # label lookups inside the per-step loop below were a real, if smaller,
+    # contributor to the same pandas-indexing overhead profiled as the
+    # dominant cost of this function (confirmed 2026-10-20); a RangeIndex
+    # (which mass_df always has, coming out of compile_results/stich) makes
+    # label == position here, which the ORIGINAL code already implicitly
+    # relied on (`mass_df.loc[t, p]` with `t` a plain loop integer), so
+    # positional array access is exactly equivalent, not just faster.
+    mass_arr = mass_df.to_numpy()
+
+    # Preallocated arrays (not DataFrames) for the two outputs, matching
+    # the original's all-zero initialisation -- filled via cheap array
+    # writes in the loop below, wrapped in a DataFrame only once at the
+    # end, same index/columns as before.
+    retained_mass_arr = np.zeros((n_steps_minus_1, len(mass_df.columns)))
+    retention_fraction_arr = np.zeros((n_steps_minus_1, len(mass_df.columns)))
+
+    # Per-phase (NOT per-step) cache: the Fe-species column filter only
+    # depends on a phase's own DataFrame columns, which never change
+    # during this function, and the whole (steps x oxides) array can be
+    # pulled out of pandas ONCE instead of via a fresh `.loc[step, cols]`
+    # lookup on every single (phase, step) query -- confirmed by profiling
+    # (2026-10-20) that this was the dominant cost of `stich`/`calculate_
+    # retained_masses` for a batch with Frac_solid/Frac_fluid set:
+    # clean_phase_comp was called ~1000+ times per run, re-deriving its
+    # column filter and re-walking pandas' label-based indexing machinery
+    # every time, for data that is identical across every one of those
+    # calls for a given phase.
+    _phase_arrays: dict[str, np.ndarray] = {}
+
+    def _phase_array(phase_name: str) -> np.ndarray:
+        arr = _phase_arrays.get(phase_name)
+        if arr is None:
+            df = phase_dict[phase_name]
+            # Regex matches FeO, Fe2O3, or Fe3/Fet variations, leaving FeOt intact
+            exclude_pattern = r"^(FeO|Fe2O3)(_|\b)|^Fe3.*Fet"
+            cols_to_use = [
+                c
+                for c in df.columns
+                if not re.search(exclude_pattern, c, re.IGNORECASE)
+            ]
+            arr = df[cols_to_use].fillna(0.0).to_numpy() / 100.0
+            _phase_arrays[phase_name] = arr
+        return arr
 
     def clean_phase_comp(phase_name: str, step: int) -> np.ndarray:
         """Extracts compositional vector excluding non-total Fe species dynamically."""
-        df = phase_dict[phase_name]
-        # Regex matches FeO, Fe2O3, or Fe3/Fet variations, leaving FeOt intact
-        exclude_pattern = r"^(FeO|Fe2O3)(_|\b)|^Fe3.*Fet"
-        cols_to_use = [
-            c
-            for c in df.columns
-            if not re.search(exclude_pattern, c, re.IGNORECASE)
-        ]
-        return df.loc[step, cols_to_use].fillna(0.0).values / 100.0
+        return _phase_array(phase_name)[step]
 
     def is_fixed_phase(phase_name: str) -> bool:
         """Determines if a phase should be 100% retained based on the residual list."""
@@ -312,7 +375,7 @@ def calculate_retained_masses(
         active_phases = [
             p
             for p in mass_df.columns
-            if p in phase_dict and mass_df.loc[t, p] > 0
+            if p in phase_dict and mass_arr[t, mass_cols[p]] > 0
         ]
 
         if not active_phases:
@@ -326,7 +389,7 @@ def calculate_retained_masses(
         active_next_phases = [
             p
             for p in mass_df.columns
-            if p in phase_dict and mass_df.loc[t + 1, p] > 0
+            if p in phase_dict and mass_arr[t + 1, mass_cols[p]] > 0
         ]
 
         if not active_next_phases:
@@ -338,19 +401,19 @@ def calculate_retained_masses(
 
         C_next = np.zeros(num_oxides)
         for p in active_next_phases:
-            p_mass = mass_df.loc[t + 1, p]
+            p_mass = mass_arr[t + 1, mass_cols[p]]
             p_comp = clean_phase_comp(p, t + 1)
             C_next += p_mass * p_comp
 
         # 3. Process Fixed Phases (Retain 100% mass at step t)
         C_fixed = np.zeros(num_oxides)
         for p in fixed_phases:
-            orig_mass = mass_df.loc[t, p]
+            orig_mass = mass_arr[t, mass_cols[p]]
             p_comp = clean_phase_comp(p, t)
 
             # Store 100% retention directly
-            retained_mass_df.loc[t, p] = orig_mass
-            retention_fraction_df.loc[t, p] = 100.0
+            retained_mass_arr[t, mass_cols[p]] = orig_mass
+            retention_fraction_arr[t, mass_cols[p]] = 100.0
 
             # Accumulate oxide mass contribution from fixed phases
             C_fixed += orig_mass * p_comp
@@ -391,12 +454,19 @@ def calculate_retained_masses(
         # 8. Store results for variable phases
         for idx, p in enumerate(variable_phases):
             r_mass = retained_masses[idx]
-            orig_mass = mass_df.loc[t, p]
+            orig_mass = mass_arr[t, mass_cols[p]]
 
-            retained_mass_df.loc[t, p] = r_mass
-            retention_fraction_df.loc[t, p] = (
+            retained_mass_arr[t, mass_cols[p]] = r_mass
+            retention_fraction_arr[t, mass_cols[p]] = (
                 (r_mass / orig_mass) * 100.0 if orig_mass > 0 else 0.0
             )
+
+    retained_mass_df = pd.DataFrame(
+        retained_mass_arr, index=mass_df.index[:-1], columns=mass_df.columns
+    )
+    retention_fraction_df = pd.DataFrame(
+        retention_fraction_arr, index=mass_df.index[:-1], columns=mass_df.columns
+    )
 
     return retained_mass_df, retention_fraction_df
 
@@ -650,11 +720,18 @@ def memory_limit(cores = multiprocessing.cpu_count()):
 
 def check_array(var):
     '''
-    Checks the provided data is a numpy array. If a list is provided instead it is converted.
+    Checks the provided data is a numpy array. If a list or pandas Series is provided instead
+    it is converted.
     '''
     if type(var) == list:
         var_new = np.array(var)
         return var_new
+    elif isinstance(var, pd.Series):
+        # Independent of to_float's own pd.Series handling (see that function's
+        # comment for the full diagnosis) -- check_array is called on its own in
+        # some places, and its stated job is "guarantee this is a numpy array", so
+        # it should not pass a Series through unconverted either.
+        return var.to_numpy()
     else:
         return var
 
@@ -791,6 +868,9 @@ def _ensure_julia_workers():
         # jl.seval("@everywhere using PythonCall")
         jl.seval("@everywhere using MAGEMinCalc")
         print("Julia Environment and Workers Ready.")
+        # MAGEMinCalc loads MAGEMin_C with `using`, so it is reachable as MAGEMinCalc.MAGEMin_C
+        print(f"MAGEMinCalc v{jl.seval('string(pkgversion(MAGEMinCalc))')}, "
+              f"MAGEMin_C v{jl.seval('string(pkgversion(MAGEMinCalc.MAGEMin_C))')}")
         _JULIA_WORKERS_READY = True
 
 def activate_petthermotools_env():
@@ -976,13 +1056,26 @@ def _ensure_julia_ready():
         else:
             print("Julia environment not available. Please run the `install_MAGEMinCalc()` function first.")
 
+def _reset_comp_index(comp):
+    '''
+    The calculations look up DataFrame rows by label (comp.loc[i] for i = 0, 1, 2, ...), so a composition
+    DataFrame needs the index 0, 1, ..., n-1. If it has a different index, a copy with the index reset is
+    returned and a message is printed; otherwise (including dicts, Series and None) the input is returned as is.
+    The caller's DataFrame is never modified.
+    '''
+    if isinstance(comp, pd.DataFrame) and not comp.index.equals(pd.RangeIndex(len(comp))):
+        print("Note: the index of the input DataFrame has been reset to 0, 1, 2, ... for these calculations. "
+              "The index of the output may not match the index of the input.")
+        return comp.copy().reset_index(drop=True)
+    return comp
+
 def to_float(x):
     '''
-    Converts input data (scalar, list, tuple, or numpy array) to float type.
+    Converts input data (scalar, list, tuple, numpy array, or pandas Series) to float type.
 
     Parameters:
     ----------
-    x : scalar (int, float) or array-like (list, tuple, np.ndarray)
+    x : scalar (int, float) or array-like (list, tuple, np.ndarray, pd.Series)
         The input data to be converted. Can also be None.
 
     Returns:
@@ -996,6 +1089,21 @@ def to_float(x):
         return float(x)
     if isinstance(x, (list, tuple)):
         return [float(v) for v in x]
+    if isinstance(x, pd.Series):
+        # A column pulled straight out of a DataFrame (e.g. `T_C=data['Temperature']`)
+        # is a very natural way to pass per-row values, but previously fell through
+        # to the "leave unchanged" branch below -- every caller's own
+        # `type(x) == np.ndarray` check then missed it (np.zeros(n) + a Series is
+        # still a Series, not an ndarray, so the length>1 broadcast branch some
+        # callers use doesn't convert it either), so the WHOLE Series got treated
+        # as a single scalar value and broadcast per row instead of being indexed
+        # per row. Confirmed live via equilibrate_multi: the MELTS engine was
+        # silently handed a pandas Series as its pressure/temperature, every row's
+        # calcEquilibriumState() failed internally, and that failure was masked by
+        # equilibrate_MELTS's own bare `except:`, surfacing much later as a
+        # confusing IndexError/KeyError in stich_work. .to_numpy() drops the
+        # pandas index, same as how a list input is already treated positionally.
+        return x.to_numpy().astype(float)
     if isinstance(x, np.ndarray):
         return x.astype(float)
     return x  # leave unchanged if unexpected type
@@ -1366,23 +1474,34 @@ def compile_results(results):
 
     index_map = {step: i for i, step in enumerate(sorted_steps)}
 
-    # create new output to populate with results
-    new_results = {}
+    # Determine each key's columns (identical logic/branching to before) and
+    # preallocate one NaN-filled NUMPY array per key, rather than a
+    # DataFrame -- filled below via direct array-row assignment (cheap: a
+    # single memcpy-like write) instead of per-cell `.iloc[row_i] = value`
+    # (expensive: pandas re-validates dtype and rebuilds internal block
+    # structure on every single-row write -- confirmed via profiling to be
+    # the dominant cost of this function, ~630ms/run, almost entirely
+    # inside pandas' _setitem_with_indexer machinery). Each DataFrame is
+    # built ONCE at the end from the completed array, so the returned
+    # structure (columns, index, float64 dtype, NaN for anything never
+    # filled) is identical to before.
+    columns_by_key = {}
+    arrays = {}
 
     for key in unique_keys:
         if key == "Conditions":
             columns = ['temperature', 'pressure', 'h', 's', 'v', 'mass', 'dvdp', 'logfO2']
-            new_results[key] = pd.DataFrame(index=range(n_steps), columns=columns, dtype=float)
-
         elif "_prop" not in key:
             columns = ['SiO2', 'TiO2', 'Al2O3', 'Fe2O3', 'Cr2O3', 'FeO',
                     'MnO', 'MgO', 'CaO', 'Na2O', 'K2O',
                     'P2O5', 'H2O', 'CO2']
-            new_results[key] = pd.DataFrame(index=range(n_steps), columns=columns, dtype=float)
-
         elif "_key" not in key:
             columns = properties[key]
-            new_results[key] = pd.DataFrame(index=range(n_steps), columns=columns, dtype=float)
+        else:
+            continue   # matches the original's implicit no-entry fallthrough
+
+        columns_by_key[key] = columns
+        arrays[key] = np.full((n_steps, len(columns)), np.nan, dtype=float)
 
     # fill output
     for step, step_data in results.items():
@@ -1394,17 +1513,22 @@ def compile_results(results):
             if key.endswith("_keys"):
                 continue
 
-            if key not in new_results:
+            if key not in arrays:
                 continue
-            
-            if len(value) == len(new_results[key].iloc[row_i]):
-                new_results[key].iloc[row_i] = value
+
+            if len(value) == arrays[key].shape[1]:
+                arrays[key][row_i, :] = value
             else:
                 print(f"Size mismatch, potentially errored results on step {row_i}")
-    
+
+    new_results = {
+        key: pd.DataFrame(arrays[key], index=range(n_steps), columns=columns_by_key[key])
+        for key in unique_keys if key in arrays
+    }
+
     return new_results
 
-def stich(Res, multi = None, Model = None, Frac_fluid = None, Frac_solid = None):
+def stich(Res, multi = None, Model = None, Frac_fluid = None, Frac_solid = None, Frac_liquid = None):
     '''
     Processes, cleans, and combines the raw output from single or multiple 
     alphaMELTS/MAGEMinCalc calculations into a standardized format.
@@ -1446,12 +1570,12 @@ def stich(Res, multi = None, Model = None, Frac_fluid = None, Frac_solid = None)
     if "MELTS" in Model:
         Order = ['SiO2', 'TiO2', 'Al2O3', 'Cr2O3', 'Fe2O3', 'FeO', 'FeOt', 'MnO', 'MgO', 'CaO', 'Na2O', 'K2O', 'P2O5', 'H2O', 'CO2', 'Fe3Fet']
         if multi is None:
-            Results = stich_work(Results = Results, Order = Order, Model = "MELTS", Frac_fluid = Frac_fluid, Frac_solid = Frac_solid)
+            Results = stich_work(Results = Results, Order = Order, Model = "MELTS", Frac_fluid = Frac_fluid, Frac_solid = Frac_solid, Frac_liquid = Frac_liquid)
         else:
             for Ind in Res:
                 Result = Res[Ind].copy()
                 # if "Conditions" in Result.keys():
-                Result = stich_work(Results = Result, Order = Order, Model = "MELTS", Frac_fluid = Frac_fluid, Frac_solid = Frac_solid)
+                Result = stich_work(Results = Result, Order = Order, Model = "MELTS", Frac_fluid = Frac_fluid, Frac_solid = Frac_solid, Frac_liquid = Frac_liquid)
                 Results[Ind] = Result.copy()
     else:
         if Model == "Weller2024":
@@ -1460,16 +1584,16 @@ def stich(Res, multi = None, Model = None, Frac_fluid = None, Frac_solid = None)
             Order = ['SiO2', 'TiO2', 'Al2O3', 'Cr2O3', 'FeOt', 'MgO', 'CaO', 'Na2O', 'K2O', 'H2O', 'Fe3Fet']
 
         if multi is None:
-            Results = stich_work(Results = Results, Order = Order, Model = "Green2025", Frac_fluid = Frac_fluid, Frac_solid = Frac_solid)
+            Results = stich_work(Results = Results, Order = Order, Model = "Green2025", Frac_fluid = Frac_fluid, Frac_solid = Frac_solid, Frac_liquid = Frac_liquid)
         else:
             for Ind in Res:
                 Result = Res[Ind].copy()
-                Result = stich_work(Results = Result, Order = Order, Model = "Green2025", Frac_fluid = Frac_fluid, Frac_solid = Frac_solid)
+                Result = stich_work(Results = Result, Order = Order, Model = "Green2025", Frac_fluid = Frac_fluid, Frac_solid = Frac_solid, Frac_liquid = Frac_liquid)
                 Results[Ind] = Result.copy()
 
     return Results
 
-def stich_work(Results = None, Order = None, Model = "MELTS", Frac_fluid = None, Frac_solid = None):
+def stich_work(Results = None, Order = None, Model = "MELTS", Frac_fluid = None, Frac_solid = None, Frac_liquid = None):
     '''
     Internal worker function for `stich`. Performs the core unit conversions, 
     data cleaning, Fe speciation, and property standardization on a single 
@@ -1620,6 +1744,9 @@ def stich_work(Results = None, Order = None, Model = "MELTS", Frac_fluid = None,
                 if n != 'liquid1' and n != 'liq1':
                     Results_Mass[n + '_cumsum'] = Results_Mass[n].fillna(0.0).cumsum()
 
+    # if Frac_liquid:
+    #     Results_Mass['liquid1_cumsum'] = Results_Mass['liquid1'].fillna(0.0).cumsum()
+
     Results_All = Results['Conditions'].copy()
     for R in Results:
         if R != "Conditions" and R != "sys":
@@ -1683,6 +1810,19 @@ def stich_work(Results = None, Order = None, Model = "MELTS", Frac_fluid = None,
             zero_row = pd.DataFrame(0, index=[0], columns=residual_mass.columns)
             residual_mass = pd.concat([zero_row, residual_mass], ignore_index = True)
             Results['mass_g'][residual_mass.columns] = Results['mass_g'][residual_mass.columns] - residual_mass.cumsum()
+
+        if Frac_liquid:
+            Results['mass_g']['liquid1_cumsum'] = Results['mass_g']['liquid1'].cumsum()
+            residual_mass = calculate_retained_masses(Results, residual = ['solid', 'fluid'])[0]
+            Results['residual_mass_g'] = residual_mass.copy()
+            residual_mass = residual_mass.add_suffix('_cumsum')
+            residual_mass = residual_mass.loc[:,residual_mass.columns.str.contains("liquid")]
+
+            zero_row = pd.DataFrame(0, index=[0], columns=residual_mass.columns)
+            residual_mass = pd.concat([zero_row, residual_mass], ignore_index = True)
+            Results['mass_g'][residual_mass.columns] = Results['mass_g'][residual_mass.columns] - residual_mass.cumsum()
+
+
 
         if 'fluid1' in Results.keys():
             if "MELTS" in Model:
