@@ -42,11 +42,16 @@ def AdiabaticDecompressionMelting(cores = MAX_WORKERS,
         MAGEMin variants ("Green2025", "Weller2024"), or an empirical model "pyMelt".
     bulk : dict or str, optional, default "KLB-1"
         Bulk composition name (e.g., "KLB-1") or composition dictionary. 
+    T_start_C : float, optional
+        Temperature (°C) at the first pressure of the path. If given, it is used directly and
+        `Tp_C` / `Tp_Method` are ignored.
     Tp_C : float or np.ndarray, optional, default 1350
-        Mantle **potential temperature** ($T_{\text{p}}$) in °C.
-    Tp_Method : str, optional, default "pyMelt"
-        Method to calculate the **starting temperature** ($T_{\text{start}}$) on the adiabat 
-        at $P_{\text{start\\_bar}}$. If "pyMelt", it uses the `pyMelt` adiabat calculation.
+        Mantle **potential temperature** ($T_{\text{p}}$) in °C. Only used when `T_start_C` is None.
+    Tp_Method : str, optional, default None
+        Method to calculate the **starting temperature** ($T_{\text{start}}$) on the adiabat
+        at $P_{\text{start\\_bar}}$ from `Tp_C`. If None (MELTS models), the starting temperature is
+        the one whose bulk entropy at $P_{\text{start\\_bar}}$ equals that of the subsolidus mantle at
+        `Tp_C` and 1 bar (melt suppressed). If "pyMelt", it uses the `pyMelt` solid adiabat.
     P_start_bar, P_end_bar, dp_bar : float or array, optional
         Starting, ending, and step size pressures (in bar) for the adiabatic decompression path. 
         Defaults: 30000, 2000, and 200, respectively.
@@ -196,12 +201,14 @@ def AdiabaticDecompressionMelting(cores = MAX_WORKERS,
     # perform calculation if only 1 calculation is specified
     if One == 1:
         if "MELTS" in Model or "pyMelt" in Model:
-            if Tp_Method == "pyMelt":
+            # A given T_start_C replaces the potential-temperature search entirely (Tp_C was set to
+            # None above), so the search is only run when T_start_C is None.
+            if T_start_C is None and Tp_Method == "pyMelt":
                 try:
-                    import pyMelt as m 
+                    import pyMelt as m
                 except ImportError:
                     raise RuntimeError('You havent installed pyMelt or there is an error when importing pyMelt. pyMelt is currently required to estimate the starting point for the melting calculations. Try running %pip install pyMelt')
-            else:
+            elif T_start_C is None:
                 p = Process(target = s_search, args = (q,),
                             kwargs = {'Model': Model, 'comp': comp_1, 'Tp_C': Tp_C, 'quiet_engine': quiet_engine})
                 p.start()
@@ -209,7 +216,10 @@ def AdiabaticDecompressionMelting(cores = MAX_WORKERS,
                 try:
                     s = q.get(timeout=30)
                 except:
+                    p.terminate()
+                    p.join(5)
                     raise Exception("Tp search failed. Use T_start_C instead.")
+                p.join(5)
 
             p = Process(target = AdiabaticMelt, args = (q, 1),
                         kwargs = {'Model': Model, 'comp_1': comp_1, 'comp_2': comp_2, 'comp_3': comp_3,
@@ -257,6 +267,16 @@ def AdiabaticDecompressionMelting(cores = MAX_WORKERS,
                             for r in Results.keys():
                                 _add_F(Results[r])
 
+                    # MELTS can fail part-way down the path (e.g. fractional melting at high Tp just
+                    # after cpx-out); the steps done before the failure are returned, so say so.
+                    P_final = P_path_bar[-1] if P_path_bar is not None else P_end_bar
+                    if 'All' in Results.keys() and len(Results['All']) > 0 and P_final is not None:
+                        P_last = Results['All']['P_bar'].iloc[-1]
+                        if P_last > P_final + 1e-6:
+                            print(f"Note: the calculation stopped at {P_last:.0f} bar, before the final pressure "
+                                  f"({P_final:.0f} bar), because the MELTS engine failed to converge. "
+                                  f"The results up to that point are returned.")
+
 
                     # make mass relative to 1 at the start of the model
                     # Tot = Results['mass_g'].sum(axis = 1)[0]
@@ -264,6 +284,7 @@ def AdiabaticDecompressionMelting(cores = MAX_WORKERS,
                     # Results['All'].loc[:,Results['All'].columns.str.contains('mass_g_')] = Results['All'].loc[:,Results['All'].columns.str.contains('mass_g_')]/Tot
                 return Results
             else:
+                print("Note: the melting calculation failed and returned no results.")
                 Results = {}
                 return Results
         else:

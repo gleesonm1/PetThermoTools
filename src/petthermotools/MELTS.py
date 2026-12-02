@@ -1747,22 +1747,55 @@ def AdiabaticDecompressionMelting_MELTS(Model = None, comp = None, Tp_C = None, 
             else:
                 T_start_C = mantle.adiabat(P_path_bar[0]/10000, Tp_C)
         else:
-            try:
-                T = Tp_C + 0.8*(P[0]*(100)/(3300*9.81))
-                T_search = np.linspace(Tp_C, T, 10)
-                s_search = np.zeros(len(T_search))
-                for idx, t in enumerate(T_search):
-                    melts = melts.addNodeAfter()
-                    melts.engine.temperature = t
-                    melts.engine.calcEquilibriumState(1,0)
-                    s_search[idx] = melts.engine.getProperty('s', 'bulk')
+            # Find the temperature at P[0] whose bulk entropy equals s (the entropy of the
+            # subsolidus mantle at Tp_C and 1 bar, from s_search). Bulk entropy rises monotonically
+            # with T, so: walk from Tp_C in 25 C steps (up or down) until the target is bracketed,
+            # then bisect. The answer can lie below Tp_C: at high Tp the mantle is already partly
+            # molten at P[0]. Never clamp to a fixed window's edge (the old method did, and so
+            # silently started high-Tp runs too hot), and keep every step small, because the engine
+            # starts each calculation from the previous one and can fail after a large T jump
+            # (seen: 1824 -> 1675 C at 50 kbar).
+            if s is None:
+                raise ValueError("No target entropy for the starting-temperature search. Give T_start_C, or Tp_C with the default Tp_Method.")
 
-                if s_search[0] > s_search[1]:
-                    T_start_C = np.interp(s, s_search[::-1], T_search[::-1])
+            def _s_at(T):
+                nonlocal melts
+                melts = melts.addNodeAfter()
+                melts.engine.temperature = T
+                melts.engine.calcEquilibriumState(1,0)
+                s_T = melts.engine.getProperty('s', 'bulk')
+                if not np.isfinite(s_T):
+                    raise ValueError(f"MELTS calculation failed at {T:.1f} C and {P[0]:.0f} bar")
+                return s_T
+
+            try:
+                step = 25.0
+                T_a, s_a = Tp_C, _s_at(Tp_C)
+                direction = 1.0 if s > s_a else -1.0
+                for _ in range(40):         # at most 1000 C from Tp_C
+                    T_b = T_a + direction*step
+                    s_b = _s_at(T_b)
+                    if (s_b - s)*(s_a - s) <= 0:
+                        break
+                    T_a, s_a = T_b, s_b
                 else:
-                    T_start_C = np.interp(s, s_search, T_search)
-            except:
-                raise Exception("Unable to find suitable starting temperature.")
+                    raise ValueError(f"target entropy not reached within 1000 C of Tp_C = {Tp_C} C")
+                (T_lo, s_lo), (T_hi, s_hi) = sorted([(T_a, s_a), (T_b, s_b)])
+
+                while T_hi - T_lo > 0.05:
+                    T_mid = 0.5*(T_lo + T_hi)
+                    s_mid = _s_at(T_mid)
+                    if s_mid < s:
+                        T_lo, s_lo = T_mid, s_mid
+                    else:
+                        T_hi, s_hi = T_mid, s_mid
+
+                if s_hi > s_lo:
+                    T_start_C = T_lo + (s - s_lo)*(T_hi - T_lo)/(s_hi - s_lo)
+                else:
+                    T_start_C = 0.5*(T_lo + T_hi)
+            except Exception as e:
+                raise Exception(f"Unable to find suitable starting temperature from Tp_C = {Tp_C} C. Try T_start_C instead.") from e
 
     melts.engine.temperature = T_start_C
 
@@ -1803,6 +1836,8 @@ def AdiabaticDecompressionMelting_MELTS(Model = None, comp = None, Tp_C = None, 
                         return Results
 
                     s_save[i] = melts.engine.getProperty('s','bulk')
+                    if not np.isfinite(s_save[i]):   # failed solve that did not raise
+                        return Results
                     melts = melts.addNodeAfter()
 
                     # print(s_save[i])
@@ -1818,6 +1853,8 @@ def AdiabaticDecompressionMelting_MELTS(Model = None, comp = None, Tp_C = None, 
                     return Results
                 
                 s_check = melts.engine.getProperty('s','bulk')
+                if not np.isfinite(s_check):
+                    return Results
 
                 n = n*2
                 if n > 32:
@@ -1855,6 +1892,8 @@ def AdiabaticDecompressionMelting_MELTS(Model = None, comp = None, Tp_C = None, 
                 PhaseList = melts.engine.solidNames
         except:
             return Results
+        if PhaseList is None:    # engine left in a failed state: keep the steps done so far
+            return Results
 
         for phase in PhaseList:
             if phase not in list(Results.keys()):
@@ -1877,7 +1916,12 @@ def AdiabaticDecompressionMelting_MELTS(Model = None, comp = None, Tp_C = None, 
                 s = melts.engine.getProperty('s','bulk')
             except:
                 return Results
-        
+            # A failed re-equilibration after melt extraction can return NaN instead of raising
+            # (seen just after cpx-out at high Tp). The engine cannot recover in this process, so
+            # stop here and keep the steps already done rather than losing the whole run.
+            if not np.isfinite(s):
+                return Results
+
         # if k == 0:
         #     s = melts.engine.getProperty('s','bulk')
 
