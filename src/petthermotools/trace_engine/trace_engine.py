@@ -95,8 +95,11 @@ def calc_trace_conc(results=None, elements=None, partition_models=None, D_coeffs
     def process_trace_calcs(res):
         trace_d = get_trace_d(res, d_coeffs, partition_models)
         trace_split = trace_distribution(res, trace_d)
+        # get_trace_conc updates its initial concentrations in place (step by step for
+        # fractional runs), so each run gets its own copy; otherwise a multi-run results
+        # dict would start every run from the previous run's final melt.
         conc_dict = get_trace_conc(
-            res, trace_d, trace_split, df_initial, fractional
+            res, trace_d, trace_split, df_initial.copy(), fractional
         )
 
         mass_df = res["mass_g"]

@@ -2,6 +2,37 @@
 Change Log
 ================================================
 
+Version 1.3.10 (Dec 2026)
+====================================
+Fixed a bug in calc_trace_conc when it was given the results of several fractional calculations at once (e.g. isobaric_crystallisation with a list of pressures and Frac_solid=True, or the trace_params keyword with several runs): each run started from the final melt composition of the previous run, instead of from the initial concentrations supplied. Each run now starts from initial_conc, and gives the same result as running it on its own. Single calculations, and batch (non-fractional) calculations, were not affected.
+
+Version 1.3.9 (Dec 2026)
+====================================
+AdiabaticDecompressionMelting: T_start_C now works as intended. If it is given, the calculation starts at that temperature and Tp_C is ignored; previously the starting temperature was always calculated from Tp_C.
+AdiabaticDecompressionMelting: more robust search for the starting temperature from Tp_C with the MELTS models. The previous search only looked above Tp_C, so at high potential temperatures (where the mantle is already partly molten at the starting pressure and the correct starting temperature is below Tp_C) it returned the wrong temperature or failed, and no results were returned. If no starting temperature can be found, a clear error now suggests using T_start_C instead.
+AdiabaticDecompressionMelting: if the MELTS engine fails part way through a calculation (e.g. fractional melting at high potential temperatures), the results up to that point are now returned, with a note giving the pressure at which the calculation stopped, instead of no results at all.
+
+Version 1.3.8 (Nov 2026)
+====================================
+AdiabaticDecompressionMelting with Frac=True now adds the cumulative melt fraction, F, to Results['All'].
+saturation_pressure, when solving for both pressure and liquidus temperature (T_init_C), now returns the composition of the fluid (X_H2O and X_CO2) at the saturation pressure; previously these were always NaN.
+Composition DataFrames with an index other than 0, 1, 2, ... (for example after filtering rows) are now handled correctly by the calculation functions: the index is reset for the calculation and a note is printed.
+multi_path and the crystallisation wrapper functions now raise a clear error if no starting temperature is given and find_liquidus is not True, instead of failing inside each calculation. The warning about zero H2O in MELTS calculations is now a normal Python warning rather than an error. Updated multi_path docstring.
+
+Version 1.3.7 (Nov 2026)
+====================================
+New trace_params keyword on multi_path and all of the crystallisation and decompression wrapper functions (isobaric_crystallisation, isochoric_crystallisation, polybaric_crystallisation_path, polybaric_crystallisation_onestep, isothermal_decompression, isentropic_decompression, ...): runs the trace element engine on the results of the calculation, e.g. trace_params = {'initial_conc': {'Ni': 250.0}, 'partition_models': {'ol': 'Beattie1991'}}. The function then returns (Results, trace_conc, trace_d).
+New calc_accumulated_melt function (ptt.calc_accumulated_melt): calculates the trace element composition of the accumulated (pooled) melt from a fractional melting calculation.
+New plot_ree function (ptt.plot_ree): chondrite-normalised (CI, McDonough & Sun, 1995) REE diagrams, one line per row.
+
+Version 1.3.6 (Nov 2026)
+====================================
+Fixed MELTS calculations failing on Windows with "OSError: [WinError 1] Incorrect function" when Python is run from a console (e.g. a terminal), caused by the suppression of the MELTS engine's own output in the worker processes.
+
+Version 1.3.5 (Nov 2026)
+====================================
+ptt.activate_petthermotools_env() now prints the installed versions of MAGEMinCalc and MAGEMin_C.
+
 Version 1.3.4 (Nov 2026)
 ====================================
 The trace element engine now loads with ``import petthermotools as ptt``: it is available as ``ptt.te`` (e.g. ``ptt.te.calc_trace_conc``, ``ptt.te.coeffs``), and the main functions are also available directly (``ptt.calc_trace_conc``, ``ptt.show_trace_models``, ``ptt.show_trace_citations``, ``ptt.PxTraceElementCalculator``, ``ptt.OlTraceElementCalculator``, ``ptt.GrtTraceElementCalculator``). The separate ``from petthermotools.trace_engine import trace_engine as te`` import still works.
