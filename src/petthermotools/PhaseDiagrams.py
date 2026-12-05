@@ -191,22 +191,22 @@ def phaseDiagram_calc(cores = None, Model = None, bulk = None, T_C = None, P_bar
             T_max_C = T_vec.max()
             P_min_bar = P_vec.min()
             P_max_bar = P_vec.max()
-            T_num = len(T_vec) if len(T_vec) > 175 else 175 # 175^2 = 30625, will not require batching (over ~32K)
-            P_num = len(P_vec) if len(P_vec) > 175 else 175
+            T_num = len(T_vec) if len(T_vec) > 100 else 100
+            P_num = len(P_vec) if len(P_vec) > 100 else 100
 
         except:
             if T_min_C is None: # Set reasonable defaults if no T or P vals are provided. 
                 T_min_C = 1000 if 'pMELTS' in Model else 800
             if T_max_C is None:                
                 T_max_C = 1800 if 'pMELTS' in Model else 1500
-            if T_num is None or T_num < 175:
-                T_num = 175
+            if T_num is None or T_num < 100:
+                T_num = 100
             if P_min_bar is None:
                 P_min_bar = 10000 if 'pMELTS' in Model else 1
             if P_max_bar is None:
                 P_max_bar = 30000 if 'pMELTS' in Model else 10000
-            if P_num is None or P_num < 175:
-                P_num = 175
+            if P_num is None or P_num < 100:
+                P_num = 100
 
         # Express a grid as a PT path to keep output table as singular unit 
         Path_Table = grid_sample([[P_min_bar, P_max_bar, P_num], [T_min_C, T_max_C, T_num]])
