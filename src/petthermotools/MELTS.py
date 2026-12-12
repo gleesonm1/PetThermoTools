@@ -11,7 +11,8 @@ from petthermotools.GenFuncs import _permanently_quiet_engine_output
 
 def equilibrate_MELTS(Model = None, P_bar = None, T_C = None, comp = None,
                       fO2_buffer = None, fO2_offset = None, Suppress = None, Suppress_except=None,
-                      trail = None, melts = None, Affinity = True, skip_bulk_update = False):
+                      trail = None, melts = None, Affinity = True, skip_bulk_update = False,
+                      skip_suppress = False):
     Results = {}
     AffinityOut = {}
 
@@ -55,7 +56,12 @@ def equilibrate_MELTS(Model = None, P_bar = None, T_C = None, comp = None,
     melts.engine.pressure = P_bar
     melts.engine.temperature = T_C
 
-    if Suppress is None:
+    if skip_suppress:
+        # The caller (phaseDiagram_calc's isobar chain) has already applied the phase
+        # suppression to an ancestor node; addNodeAfter() inherits it, and `melts` is solved
+        # in place so the next point can be hopped off this point's solved node.
+        pass
+    elif Suppress is None:
         melts.engine.setSystemProperties("Suppress", "rutile")
         melts.engine.setSystemProperties("Suppress", "tridymite")
         

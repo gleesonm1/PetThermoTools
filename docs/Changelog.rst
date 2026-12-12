@@ -2,6 +2,14 @@
 Change Log
 ================================================
 
+Unreleased
+====================================
+phaseDiagram_calc has a new calculation method for the MELTS models. The grid is split into chains of adjacent isobars, one per core; each chain is solved on one MELTS engine, each isobar from high to low temperature, so every point starts from its neighbour's solution. In tests on six bulk compositions (basalt, G2, KG1, KLB-1, gabbro, hydrous rhyolite; 21 x 21 grids, 4 cores) it was 1.4-700x faster than the previous method on five of them (1 s slower on the basalt), left no failed points, and gave the same result on every run. The previous method left 1-5 failed points on five of the six. Wrong assemblages (a higher-energy result than the best one found) fell from 3 to 0 on KG1 and 1 to 0 on KLB-1, but remain near the solidus of the hydrous rhyolite (19 points with both methods; 10 with recheck=True). Points that fail are solved once more on a fresh engine (retry=True). New options: timeout, retry, recheck (re-solve points on assemblage boundaries with a fresh engine and keep the lower-energy result; about 10x slower, worth using for hydrous, near-solidus diagrams) and isobars_per_chain. Points that never converge are now kept with NaN values (previously zeros). MAGEMin and nGibbs models are unchanged.
+phaseDiagram_refine uses the new phaseDiagram_calc for its new points.
+The previous functions are available for one release as phaseDiagram_calc_v1 and phaseDiagram_refine_v1. phaseDiagram_calc_v2 and phaseDiagram_refine_v2 are now other names for phaseDiagram_calc and phaseDiagram_refine.
+Fixed phaseDiagram_calc_v1 (and so phaseDiagram_calc with MAGEMin models) failing when the grid is given as T_min_C/T_max_C/T_num or P_min_bar/P_max_bar/P_num.
+A worker process that is stopped part-way through sending a result (after a timeout) can no longer leave the whole calculation waiting forever; worker processes also start faster.
+
 Version 1.3.10 (Dec 2026)
 ====================================
 Fixed a bug in calc_trace_conc when it was given the results of several fractional calculations at once (e.g. isobaric_crystallisation with a list of pressures and Frac_solid=True, or the trace_params keyword with several runs): each run started from the final melt composition of the previous run, instead of from the initial concentrations supplied. Each run now starts from initial_conc, and gives the same result as running it on its own. Single calculations, and batch (non-fractional) calculations, were not affected.

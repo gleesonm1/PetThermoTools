@@ -12,7 +12,8 @@ import platform
 import subprocess
 from petthermotools.Compositions import *
 from petthermotools.core_config import MAX_WORKERS, get_performance_core_count
-from scipy.optimize import nnls
+# scipy.optimize (~0.3 s to import) is imported where nnls is used, so that MELTS worker processes,
+# which import this module, start without it. ptt.nnls is still provided by __init__.py.
 
 
 @contextlib.contextmanager
@@ -449,6 +450,7 @@ def calculate_retained_masses(
             continue
 
         # 7. Solve NNLS for variable phases
+        from scipy.optimize import nnls
         retained_masses, _ = nnls(A_var_clean, C_target_clean)
 
         # 8. Store results for variable phases
