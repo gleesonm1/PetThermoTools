@@ -1278,97 +1278,53 @@ def phaseDiagram_refine(Data=None, Model=None, bulk=None, Fe3Fet_Liq=None, H2O_L
     P_bar_new = np.round(np.linspace(np.nanmin(P_bar), np.nanmax(P_bar), 2 * len(P_bar) - 1), 2)
 
     T, P = np.meshgrid(T_C_new, P_bar_new)
-
-    def combine_headers(row):
-        return ','.join([col[5:] for col in Combined.loc[:, Combined.columns.str.contains('mass_g_')].columns
-                          if row[col] > 0.0 and not pd.isna(row[col])])
-
-    Combined['PhaseResults'] = Combined.apply(combine_headers, axis=1).tolist()
-
-    unique_combined_T_C = set(np.round(Combined['T_C'].unique(), 2))
-    unique_combined_P_bar = set(np.round(Combined['P_bar'].unique(), 2))
-
     flattened_T = np.round(T.flatten(), 2)
     flattened_P = np.round(P.flatten(), 2)
 
-    matching_df = Data.copy()
-    T_C = []
-    P_bar = []
-    A = None
-    for i in range(len(flattened_T)):
-        if flattened_T[i] in unique_combined_T_C and flattened_P[i] in unique_combined_P_bar:
+    # Same selection as phaseDiagram_refine_v1, with the lookups built once: v1 searches the
+    # whole table for every neighbour and re-stacks the growing array for every interpolated
+    # point, which took ~16 s of a 27 s second refine pass on a 61x41 KLB-1 grid.
+    #
+    # Assemblage of each existing row ('' when no phase has mass, e.g. a failed point).
+    mass_cols = [c for c in Combined.columns if 'mass_g_' in c]
+    has_phase = np.nan_to_num(Combined[mass_cols].to_numpy(dtype=float), nan=0.0) > 0.0
+    names = np.array([c[5:] for c in mass_cols], dtype=object)
+    assemblage = [','.join(names[m]) for m in has_phase]
+
+    row_of = {}                                  # (T_C, P_bar) -> first row with those values
+    for r, key in enumerate(zip(Combined['T_C'].to_numpy(), Combined['P_bar'].to_numpy())):
+        row_of.setdefault(key, r)
+
+    old_T = set(np.round(Combined['T_C'].unique(), 2))
+    old_P = set(np.round(Combined['P_bar'].unique(), 2))
+    new_T, new_P = np.unique(flattened_T), np.unique(flattened_P)
+    pos_T = {v: k for k, v in enumerate(new_T)}
+    pos_P = {v: k for k, v in enumerate(new_P)}
+
+    values = Data.to_numpy()
+    iT, iP = Data.columns.get_loc('T_C'), Data.columns.get_loc('P_bar')
+    interpolated, T_C, P_bar = [], [], []
+    for fT, fP in zip(flattened_T, flattened_P):
+        T_known, P_known = fT in old_T, fP in old_P
+        if T_known and P_known:
             continue
-        elif flattened_T[i] in unique_combined_T_C and flattened_P[i] not in unique_combined_P_bar:
-            sorted_arr = np.sort(np.unique(flattened_P))
-            idx = np.searchsorted(sorted_arr, flattened_P[i])
-            below = sorted_arr[idx - 1]
-            above = sorted_arr[idx + 1]
+        # neighbours in the existing grid: 2 along an isotherm or isobar, 4 at a cell centre
+        Tn = (fT,) if T_known else (new_T[pos_T[fT] - 1], new_T[pos_T[fT] + 1])
+        Pn = (fP,) if P_known else (new_P[pos_P[fP] - 1], new_P[pos_P[fP] + 1])
+        rows = [row_of[(t, p)] for p in Pn for t in Tn]
+        if len({assemblage[r] for r in rows}) == 1:          # all the same: interpolate
+            row = values[rows[0]]
+            for r in rows[1:]:
+                row = row + values[r]
+            row = row / len(rows)
+            row[iT], row[iP] = fT, fP
+            interpolated.append(row)
+        else:                                                 # a phase boundary: calculate
+            T_C.append(fT)
+            P_bar.append(fP)
 
-            if Combined['PhaseResults'].iloc[np.where((Combined['T_C'].values == flattened_T[i]) & (Combined['P_bar'].values == below))[0][0]] == Combined['PhaseResults'].iloc[np.where((Combined['T_C'].values == flattened_T[i]) & (Combined['P_bar'].values == above))[0][0]]:
-                if A is None:
-                    A = (matching_df.iloc[np.where((Combined['T_C'].values == flattened_T[i]) & (Combined['P_bar'].values == below))[0][0], :].values + matching_df.iloc[np.where((Combined['T_C'].values == flattened_T[i]) & (Combined['P_bar'].values == above))[0][0], :].values) / 2
-                    A[0] = flattened_T[i]
-                    A[1] = flattened_P[i]
-                else:
-                    B = (matching_df.iloc[np.where((Combined['T_C'].values == flattened_T[i]) & (Combined['P_bar'].values == below))[0][0], :].values + matching_df.iloc[np.where((Combined['T_C'].values == flattened_T[i]) & (Combined['P_bar'].values == above))[0][0], :].values) / 2
-                    B[0] = flattened_T[i]
-                    B[1] = flattened_P[i]
-                    A = np.vstack((A, B))
-            else:
-                T_C.append(flattened_T[i])
-                P_bar.append(flattened_P[i])
-        elif flattened_T[i] not in unique_combined_T_C and flattened_P[i] in unique_combined_P_bar:
-            sorted_arr = np.sort(np.unique(flattened_T))
-            idx = np.searchsorted(sorted_arr, flattened_T[i])
-            below = sorted_arr[idx - 1]
-            above = sorted_arr[idx + 1]
-
-            if Combined['PhaseResults'].iloc[np.where((Combined['T_C'].values == below) & (Combined['P_bar'].values == flattened_P[i]))[0][0]] == Combined['PhaseResults'].iloc[np.where((Combined['T_C'].values == above) & (Combined['P_bar'].values == flattened_P[i]))[0][0]]:
-                if A is None:
-                    A = (matching_df.iloc[np.where((Combined['T_C'].values == below) & (Combined['P_bar'].values == flattened_P[i]))[0][0], :].values + matching_df.iloc[np.where((Combined['T_C'].values == above) & (Combined['P_bar'].values == flattened_P[i]))[0][0], :].values) / 2
-                    A[0] = flattened_T[i]
-                    A[1] = flattened_P[i]
-                else:
-                    B = (matching_df.iloc[np.where((Combined['T_C'].values == below) & (Combined['P_bar'].values == flattened_P[i]))[0][0], :].values + matching_df.iloc[np.where((Combined['T_C'].values == above) & (Combined['P_bar'].values == flattened_P[i]))[0][0], :].values) / 2
-                    B[0] = flattened_T[i]
-                    B[1] = flattened_P[i]
-                    A = np.vstack((A, B))
-            else:
-                T_C.append(flattened_T[i])
-                P_bar.append(flattened_P[i])
-        else:
-            sorted_arr = np.sort(np.unique(flattened_T))
-            idx = np.searchsorted(sorted_arr, flattened_T[i])
-            below_T = sorted_arr[idx - 1]
-            above_T = sorted_arr[idx + 1]
-
-            sorted_arr = np.sort(np.unique(flattened_P))
-            idx = np.searchsorted(sorted_arr, flattened_P[i])
-            below_P = sorted_arr[idx - 1]
-            above_P = sorted_arr[idx + 1]
-
-            index_1 = np.where((Combined['T_C'].values == below_T) & (Combined['P_bar'].values == below_P))[0][0]
-            index_2 = np.where((Combined['T_C'].values == above_T) & (Combined['P_bar'].values == below_P))[0][0]
-            index_3 = np.where((Combined['T_C'].values == below_T) & (Combined['P_bar'].values == above_P))[0][0]
-            index_4 = np.where((Combined['T_C'].values == above_T) & (Combined['P_bar'].values == above_P))[0][0]
-
-            if Combined['PhaseResults'].loc[index_1] == Combined['PhaseResults'].loc[index_2] == Combined['PhaseResults'].loc[index_3] == Combined['PhaseResults'].loc[index_4]:
-                if A is None:
-                    A = (matching_df.iloc[index_1, :] + matching_df.iloc[index_2, :] + matching_df.iloc[index_3, :] + matching_df.iloc[index_4, :]) / 4
-                    A["T_C"] = flattened_T[i]
-                    A["P_bar"] = flattened_P[i]
-                else:
-                    B = (matching_df.iloc[index_1, :] + matching_df.iloc[index_2, :] + matching_df.iloc[index_3, :] + matching_df.iloc[index_4, :]) / 4
-                    B["T_C"] = flattened_T[i]
-                    B["P_bar"] = flattened_P[i]
-                    A = np.vstack((A, B))
-            else:
-                T_C.append(flattened_T[i])
-                P_bar.append(flattened_P[i])
-
-    B = matching_df.values
-    C = np.concatenate((A, B))
-    matching_df = pd.DataFrame(columns=list(matching_df.keys()), data=C)
+    data = np.concatenate((np.vstack(interpolated), values)) if interpolated else values
+    matching_df = pd.DataFrame(columns=list(Data.columns), data=data)
 
     matching_df['T_C'] = np.round(matching_df['T_C'], 2)
     matching_df['P_bar'] = np.round(matching_df['P_bar'], 2)
