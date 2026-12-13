@@ -9,6 +9,7 @@ phaseDiagram_refine uses the new phaseDiagram_calc for its new points, and choos
 The previous functions are available for one release as phaseDiagram_calc_v1 and phaseDiagram_refine_v1. phaseDiagram_calc_v2 and phaseDiagram_refine_v2 are now other names for phaseDiagram_calc and phaseDiagram_refine.
 Fixed phaseDiagram_calc_v1 (and so phaseDiagram_calc with MAGEMin models) failing when the grid is given as T_min_C/T_max_C/T_num or P_min_bar/P_max_bar/P_num.
 A worker process that is stopped part-way through sending a result (after a timeout) can no longer leave the whole calculation waiting forever; worker processes also start faster.
+Fixed batch calculations (equilibrate_multi, findLiq_multi, saturation_pressure, multi_path, phaseDiagram_calc, ...) occasionally stopping with "BrokenPipeError: [WinError 109] The pipe has been ended" on Windows, when a worker process finished at the same moment the calculation was checking on it.
 
 Version 1.3.10 (Dec 2026)
 ====================================

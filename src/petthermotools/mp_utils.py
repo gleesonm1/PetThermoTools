@@ -201,6 +201,20 @@ def _worker_loop(task_fn, conn, task_kwargs, max_tasks):
         sender.close()
 
 
+def _readable(conn):
+    """True if `conn` has a message waiting or has reached end-of-file (the worker closed it).
+
+    On POSIX, poll() returns True at end-of-file, and the recv() that follows raises EOFError.
+    On Windows it raises BrokenPipeError instead (WinError 109) once the other end is closed and
+    the pipe is empty, so a worker exiting just after its last message used to abort run_tasks
+    (seen on a GitHub Windows runner, 2026-12-12). Treated as end-of-file here, so the next recv()
+    raises and the worker is removed exactly as on POSIX."""
+    try:
+        return conn.poll(0)
+    except OSError:
+        return True
+
+
 def run_tasks(
     task_fn: Callable,
     indices: Iterable[Any],
@@ -508,12 +522,12 @@ def run_tasks(
                         _remove(pid)
                         break
                     _handle(pid, message)
-                    if not conn.poll(0):
+                    if not _readable(conn):
                         break
 
             # 5. Belt and braces: a process that is gone but whose pipe did not report EOF.
             for pid, w in list(workers.items()):
-                if not w.process.is_alive() and not w.conn.poll(0):
+                if not w.process.is_alive() and not _readable(w.conn):
                     _remove(pid)
 
         return results
