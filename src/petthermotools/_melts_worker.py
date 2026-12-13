@@ -65,16 +65,27 @@ def _apply_suppress_to_node(node, Suppress, T_C, P_bar):
         node.engine.setSystemProperties("Suppress", p)
 
 
-def _isobar_chain_task(q, segment, *, Model, comp, fO2_buffer=None, Suppress=None, quiet_engine=True):
+def _isobar_chain_task(q, segment, *, Model, comp, fO2_buffer=None, Suppress=None, quiet_engine=True,
+                       max_step_up=None):
     """run_tasks worker for phaseDiagram_calc: walk one chain of points on ONE engine.
 
-    segment = (segment_id, ((row, T_C, P_bar, fO2_offset), ...)): one or more adjacent isobars, each
-    from high to low T. Each point is hopped off the previous point's solved node, so it starts
-    from its neighbour's equilibrium (the first point of each later isobar starts from the coldest
-    point of the isobar before it). Every point is reported (q.put) as soon as it is solved, so a
-    failure loses only the point in flight. Raises on a non-converged point, or on a stalled one
-    (the previous point's phase masses returned unchanged, see Liq._check_not_stalled); the caller
-    restarts the rest of the chain on a fresh engine."""
+    segment = (segment_id, ((row, T_C, P_bar, fO2_offset), ...)): the points in the order to solve
+    them (PhaseDiagrams._isobar_segments: adjacent isobars, on a regular grid alternately
+    hot->cold and cold->hot). Each point is hopped off the previous point's solved node, so it
+    starts from its neighbour's equilibrium.
+
+    Stops early, before a point more than `max_step_up` degrees hotter than the previous point
+    when the previous point has no liquid; the caller solves the rest of the chain in a new
+    process. From a melt-free state 300-600 C colder, pMELTS put KLB-1 at 1800 C into
+    Cpx + Ol + Sp with no liquid (2026-12-12). Hopping off an older (hotter) node, or a new
+    MELTSdynamic in the same process, does not avoid that -- the C library keeps the last solved
+    state per process -- but a new process does. (Restarting before every big step up, melt or
+    not, was 2-3x slower in refine and no more accurate.)
+
+    Every point is reported (q.put) as soon as it is solved, so a failure loses only the point in
+    flight. Raises on a non-converged point, or on a stalled one (the previous point's phase masses
+    returned unchanged, see Liq._check_not_stalled); the caller skips that point and solves the
+    rest of the chain in a new process."""
     from meltsdynamic import MELTSdynamic
     from petthermotools.GenFuncs import _permanently_quiet_engine_output
     from petthermotools.MELTS import _MODEL_CODES, equilibrate_MELTS
@@ -88,8 +99,11 @@ def _isobar_chain_task(q, segment, *, Model, comp, fO2_buffer=None, Suppress=Non
     _row, T0, P0, _off = points[0]
     _apply_suppress_to_node(node, Suppress, T0, P0)
 
-    last_sig, last_TP = None, None
+    last_sig, last_TP, last_liquid = None, None, True
     for row, T_C, P_bar, fO2_offset in points:
+        if (max_step_up is not None and last_TP is not None and not last_liquid
+                and T_C - last_TP[0] > max_step_up):
+            return                     # a big step up from a melt-free point: the rest goes to a new process
         node = node.addNodeAfter()
         Results, _affinity = equilibrate_MELTS(Model=Model, comp=comp, T_C=T_C, P_bar=P_bar,
                                                fO2_buffer=fO2_buffer, fO2_offset=fO2_offset,
@@ -102,4 +116,5 @@ def _isobar_chain_task(q, segment, *, Model, comp, fO2_buffer=None, Suppress=Non
             raise RuntimeError(f"equilibrate_MELTS returned the previous point's state unchanged at "
                                f"P={P_bar} bar, T={T_C} C -- the engine stalled; not a valid equilibrium")
         last_sig, last_TP = sig, (T_C, P_bar)
+        last_liquid = 'liquid1_prop' in Results and Results['liquid1_prop']['mass'].iloc[0] > 0
         q.put([Results, row])

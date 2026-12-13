@@ -32,15 +32,39 @@ def test_one_chain_per_pressure_walked_from_hot_to_cold():
     assert sorted(row for _sid, points in segs for row, _T, _P, _o in points) == list(range(len(T_flat)))
 
 
-def test_chains_of_adjacent_isobars_are_balanced_and_each_isobar_runs_hot_to_cold():
+def test_chains_of_adjacent_isobars_are_balanced_and_walk_a_serpentine():
+    """Each chain starts at the hot end of its first isobar, then alternates direction, so every
+    step is one grid step in T or P -- never a jump from the cold end back up to the hot end."""
     T_flat, P_flat = grid([1000.0, 1100.0, 1200.0], [1000.0, 2000.0, 3000.0, 4000.0, 5000.0])
     segs = PD._isobar_segments(T_flat, P_flat, [None] * len(T_flat), n_chains=2)
     assert [[P for _r, T, P, _o in points if T == 1200.0] for _sid, points in segs] == \
         [[1000.0, 2000.0, 3000.0], [4000.0, 5000.0]]
+    assert [T for _r, T, _P, _o in segs[0][1]] == [1200.0, 1100.0, 1000.0, 1000.0, 1100.0, 1200.0,
+                                                   1200.0, 1100.0, 1000.0]
+    assert [T for _r, T, _P, _o in segs[1][1]] == [1200.0, 1100.0, 1000.0, 1000.0, 1100.0, 1200.0]
     for _sid, points in segs:
-        assert [T for _r, T, _P, _o in points] == [1200.0, 1100.0, 1000.0] * (len(points) // 3)
+        steps = [(abs(b[1] - a[1]), abs(b[2] - a[2])) for a, b in zip(points, points[1:])]
+        assert all(dT <= 100.0 and dP <= 1000.0 and (dT == 0 or dP == 0) for dT, dP in steps)
     assert sorted(row for _sid, points in segs for row, _T, _P, _o in points) == list(range(len(T_flat)))
     assert [sid for sid, _points in segs] == ["P=1000-3000", "P=4000-5000"]
+
+
+def test_scattered_points_start_each_isobar_from_the_nearer_end():
+    """Refine points: the next isobar starts from whichever end is nearer in T to where the
+    previous one finished (hot end on a tie)."""
+    T_flat = np.array([1500.0, 1400.0, 1300.0, 1450.0, 1350.0, 1200.0, 1600.0])
+    P_flat = np.array([1000.0, 1000.0, 1000.0, 2000.0, 2000.0, 3000.0, 3000.0])
+    (_sid, points), = PD._isobar_segments(T_flat, P_flat, [None] * 7, n_chains=1)
+    assert [(T, P) for _r, T, P, _o in points] == [
+        (1500.0, 1000.0), (1400.0, 1000.0), (1300.0, 1000.0),      # first isobar: hot -> cold
+        (1350.0, 2000.0), (1450.0, 2000.0),                        # 1350 is nearer 1300: upwards
+        (1600.0, 3000.0), (1200.0, 3000.0)]                        # 1600 is nearer 1450: downwards
+
+
+def test_max_step_up_is_one_step_of_the_temperature_grid():
+    assert PD._max_step_up(np.array([1200.0, 1225.0, 1250.0, 1200.0])) == pytest.approx(25.0 * 1.001)
+    assert PD._max_step_up(np.array([1300.0, 1312.5, 1400.0])) == pytest.approx(12.5 * 1.001)
+    assert PD._max_step_up(np.array([1300.0, 1300.0])) == 0.0
 
 
 def test_more_chains_than_isobars_gives_one_chain_per_isobar():

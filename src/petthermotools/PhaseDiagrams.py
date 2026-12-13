@@ -8,6 +8,7 @@ from petthermotools.MELTS import _MODEL_CODES
 from petthermotools.core_config import MAX_WORKERS, resolve_cores
 from petthermotools.Liq import equilibrate_multi_v2
 from petthermotools.mp_utils import run_tasks, TaskStatus
+import itertools
 import platform
 import multiprocessing
 from multiprocessing import Queue
@@ -590,12 +591,28 @@ from petthermotools._melts_worker import (_PHASE_DIAGRAM_DEFAULT_SUPPRESS, _appl
                                           _isobar_chain_task)
 
 
+def _max_step_up(T_flat):
+    """The largest step up in T a chain takes from a melt-free point without a new process: one
+    step of the T grid (the smallest spacing of the T values), or 0 for a single temperature."""
+    T_unique = np.unique(np.round(np.asarray(T_flat, dtype=float), 6))
+    return float(np.min(np.diff(T_unique))) * 1.001 if len(T_unique) > 1 else 0.0
+
+
 def _isobar_segments(T_flat, P_flat, fO2_offsets, n_chains=None):
-    """Split the points into chains of adjacent isobars, each isobar from its hottest point down.
+    """Split the points into chains of adjacent isobars.
 
     n_chains=None gives one chain per pressure; otherwise the pressures (ascending) are split into
-    `n_chains` contiguous blocks of near-equal size (np.array_split). Returns
-    [(segment_id, ((row, T_C, P_bar, fO2_offset), ...)), ...]."""
+    `n_chains` contiguous blocks of near-equal size (np.array_split). The first isobar of a chain
+    runs from its hottest point down; each later one starts from whichever of its ends is nearer
+    in T to where the previous isobar finished (hottest end on a tie). On a regular grid that is a
+    serpentine -- hot->cold, cold->hot, ... -- so every step is one grid step in T or P and a
+    chain never jumps from cold to hot (see _isobar_chain_task).
+
+    Chosen 2026-12-12 over (a) a new process before every step up of more than one grid step,
+    melt or not, and (b) the same rule as here with each isobar's direction chosen to need the
+    fewest new processes: on five bulks plus a 25x25 KLB-1 grid, each with two refine passes, (a)
+    was 2-3x slower and (b) left more refined points with a higher G than a fresh engine finds
+    (hydrous rhyolite 31 vs 5). Returns [(segment_id, ((row, T_C, P_bar, fO2_offset), ...)), ...]."""
     pressures = np.unique(P_flat)
     blocks = ([[P] for P in pressures] if n_chains is None
               else [b for b in np.array_split(pressures, min(int(n_chains), len(pressures))) if len(b)])
@@ -604,7 +621,9 @@ def _isobar_segments(T_flat, P_flat, fO2_offsets, n_chains=None):
         points = []
         for P in block:
             rows = np.flatnonzero(P_flat == P)
-            rows = rows[np.argsort(-T_flat[rows], kind="stable")]
+            rows = rows[np.argsort(-T_flat[rows], kind="stable")]          # hot -> cold
+            if points and abs(T_flat[rows[-1]] - points[-1][1]) < abs(T_flat[rows[0]] - points[-1][1]):
+                rows = rows[::-1]                                          # cold -> hot
             points.extend((int(r), float(T_flat[r]), float(P), fO2_offsets[r]) for r in rows)
         seg_id = f"P={block[0]:g}" if len(block) == 1 else f"P={block[0]:g}-{block[-1]:g}"
         segments.append((seg_id, tuple(points)))
@@ -615,33 +634,31 @@ def _run_isobar_chains(segments, *, cores, timeout, task_kwargs, on_result):
     """Run every chain; `on_result(row, Results)` is called for each solved point.
 
     A point that fails, stalls (Liq._check_not_stalled) or hangs for `timeout` s is skipped, and
-    the rest of its chain restarts on a fresh engine in the next round. Every round removes at
-    least one point from each failed chain, so this always ends. Returns the skipped rows."""
+    the rest of its chain is solved in a new process. A chain that stops early (a big step up in
+    T from a melt-free point, see _isobar_chain_task) continues in a new process from the point
+    where it stopped. Either way the rest is queued as soon as the chain ends, not after the other
+    chains finish. Every attempt solves or skips at least one point, so this always ends.
+    Returns the skipped rows."""
     done, skipped = set(), []
+    restarts = itertools.count(1)
 
     def _capture(item):
         Results, row = item
         done.add(row)
         on_result(row, Results)
 
-    round_num = 0
-    while segments:
-        round_num += 1
-        longest = max(len(points) for _sid, points in segments)
-        out = run_tasks(_isobar_chain_task, segments, task_kwargs=task_kwargs, cores=cores,
-                        timeout=timeout * longest + 60.0, stall_timeout=timeout, max_retries=0,
-                        max_tasks_per_worker=1, on_progress=_capture)
-        next_round = []
-        for (seg_id, points), res in out.items():
-            if res.status is TaskStatus.OK:
-                continue
-            todo = [p for p in points if p[0] not in done]
-            if not todo:
-                continue
+    def _rest_of_chain(res):
+        seg_id, points = res.index
+        todo = [p for p in points if p[0] not in done]
+        if todo and res.status is not TaskStatus.OK:
             skipped.append(todo[0][0])                 # the point in flight when it failed
-            if len(todo) > 1:
-                next_round.append((f"{seg_id}.{round_num}", tuple(todo[1:])))
-        segments = next_round
+            todo = todo[1:]
+        return [(f"{seg_id.split('#')[0]}#{next(restarts)}", tuple(todo))] if todo else []
+
+    longest = max(len(points) for _sid, points in segments)
+    run_tasks(_isobar_chain_task, segments, task_kwargs=task_kwargs, cores=cores,
+              timeout=timeout * longest + 60.0, stall_timeout=timeout, max_retries=0,
+              max_tasks_per_worker=1, on_progress=_capture, on_finalised=_rest_of_chain)
     return skipped
 
 
@@ -730,9 +747,11 @@ def phaseDiagram_calc(cores=None, Model=None, bulk=None, T_C=None, P_bar=None,
     using MELTS or MAGEMin, in parallel.
 
     MELTS models: the isobars are split into one chain of adjacent isobars per worker process.
-    Each chain runs on one engine and walks its isobars one after the other, each from high to
-    low temperature, so every grid point starts from its neighbour's solved state (the first
-    point of each later isobar starts from the coldest point of the isobar before it).
+    Each chain runs on one engine and walks its isobars one after the other, alternately from
+    high to low and from low to high temperature, so every grid point starts from its
+    neighbour's solved state. A chain never jumps more than one temperature step up from a
+    melt-free point (it continues in a new process instead): from a solid state hundreds of
+    degrees colder, MELTS can return a solid assemblage above the liquidus.
 
     Why chain: the alphaMELTS C library keeps the last solved state per process, so every
     calculation starts from whatever that process solved last. The previous version of this
@@ -926,7 +945,8 @@ def phaseDiagram_calc(cores=None, Model=None, bulk=None, T_C=None, P_bar=None,
     try:
         skipped = _run_isobar_chains(segments, cores=cores, timeout=timeout, on_result=_store,
                                      task_kwargs={'Model': Model, 'comp': comp, 'fO2_buffer': fO2_buffer,
-                                                  'Suppress': Suppress, 'quiet_engine': quiet_engine})
+                                                  'Suppress': Suppress, 'quiet_engine': quiet_engine,
+                                                  'max_step_up': _max_step_up(T_flat)})
     finally:
         pbar.close()
 

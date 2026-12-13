@@ -214,6 +214,7 @@ def run_tasks(
     kill_grace: float = 5.0,
     max_tasks_per_worker: Optional[int] = 3,
     on_progress: Optional[Callable[[Any], None]] = None,
+    on_finalised: Optional[Callable[["TaskResult"], Iterable[Any]]] = None,
 ) -> Dict[Any, TaskResult]:
     """
     Run ``task_fn(q, index, **task_kwargs)`` once per item in `indices`,
@@ -332,6 +333,11 @@ def run_tasks(
         sent. Lets a caller keep today's "partial results survive a
         timeout" behaviour instead of only getting the final per-task
         outcome.
+    on_finalised : callable, optional
+        Called with each task's final TaskResult (after any retries); may return new indices,
+        which are queued straight away (with the same settings) -- follow-up work that depends
+        on how a task ended, without waiting for the other tasks to finish. Their results are
+        in the returned dict too. New indices must not repeat earlier ones.
 
     Returns
     -------
@@ -347,7 +353,7 @@ def run_tasks(
     indices = list(indices)
     if not indices:
         return {}
-    cores = max(1, min(cores, len(indices)))
+    cores = max(1, cores)               # _top_up never starts more workers than there is work for
 
     # One duplex pipe per worker, and nothing shared between workers. With a shared
     # multiprocessing.Queue, a worker killed while writing a message (timeout, stall) took the
@@ -391,6 +397,13 @@ def run_tasks(
             status = TaskStatus.GAVE_UP
         results[index] = TaskResult(index, status, error, attempts=attempts[index])
         outstanding.discard(index)
+        if on_finalised is not None:
+            for new in on_finalised(results[index]) or ():
+                if new in attempts:
+                    raise ValueError(f"on_finalised returned an index that was already used: {new!r}")
+                attempts[new] = 1
+                outstanding.add(new)
+                pending.append(new)
 
     def _remove(pid, status=None, error=None):
         """Drop worker `pid`: make sure its process is dead and reaped, close its pipe, and
