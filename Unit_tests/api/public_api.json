@@ -39,7 +39,7 @@
 "Queue": {"kind": "function", "package": "multiprocessing", "origin": "external"},
 "REE": {"kind": "other", "package": "builtins", "origin": "own", "type": "list"},
 "Saturation": {"kind": "module", "package": "petthermotools", "origin": "own"},
-"TaskStatus": {"kind": "class", "package": "petthermotools", "origin": "own", "parameters": ["value", "names=", "kw:module=", "kw:qualname=", "kw:type=", "kw:start=", "kw:boundary="]},
+"TaskStatus": {"kind": "class", "package": "petthermotools", "origin": "own"},
 "activate_petthermotools_env": {"kind": "function", "package": "petthermotools", "origin": "own", "parameters": []},
 "animate_phaseDiagram": {"kind": "function", "package": "petthermotools", "origin": "own", "parameters": ["base_kwargs", "frame_kwargs", "P_units=", "T_units=", "label=", "colormap=", "interval="]},
 "calc_accumulated_melt": {"kind": "function", "package": "petthermotools", "origin": "own", "parameters": ["results", "trace_conc"]},

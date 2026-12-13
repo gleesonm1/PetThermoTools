@@ -36,5 +36,13 @@ def test_a_worker_killed_mid_send_does_not_hang_the_supervisor(tmp_path):
         pytest.fail("run_tasks hung after a worker was killed in the middle of sending a result")
     got = json.loads(out.read_text(encoding="utf-8"))
     assert got["seconds"] < 60
-    # every task is accounted for: the hangers and the writers were all killed by the stall check
-    assert got["status"] == {str(i): "gave_up" for i in range(8)}
+    # every task is accounted for. The hangers (even) are always killed by the stall check. A writer
+    # (odd) is killed mid-send if the stall check reaches it first, but may finish its send if the
+    # supervisor starts reading it first -- a timing race (2 of 4 finished on a GitHub macOS runner,
+    # 2026-12-12), and both outcomes are correct. At least one must be killed, or the test has not
+    # exercised a kill mid-send at all.
+    status = got["status"]
+    assert sorted(status) == [str(i) for i in range(8)]
+    assert all(status[str(i)] == "gave_up" for i in range(0, 8, 2)), status
+    assert all(status[str(i)] in ("gave_up", "ok") for i in range(1, 8, 2)), status
+    assert any(status[str(i)] == "gave_up" for i in range(1, 8, 2)), status
