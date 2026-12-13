@@ -4,8 +4,12 @@ from petthermotools.GenFuncs import *
 from petthermotools.Plotting import *
 from petthermotools.Path import *
 from petthermotools.MELTS import *
+from petthermotools.MELTS import _MODEL_CODES
 from petthermotools.core_config import MAX_WORKERS, resolve_cores
 from petthermotools.Liq import equilibrate_multi_v2
+from petthermotools.mp_utils import run_tasks, TaskStatus
+import itertools
+import platform
 import multiprocessing
 from multiprocessing import Queue
 from multiprocessing import Process
@@ -61,15 +65,19 @@ def make_grid_variables_from_phase_diagram(Results = None, x_col = "T_C", y_col 
     return X, Y, Z_dict
 
 
-def phaseDiagram_calc(cores = None, Model = None, bulk = None, T_C = None, P_bar = None, 
-                      T_min_C = None, T_max_C = None, T_num = None, 
-                      P_min_bar = None, P_max_bar = None, P_num = None, 
+def phaseDiagram_calc_v1(cores = None, Model = None, bulk = None, T_C = None, P_bar = None,
+                      T_min_C = None, T_max_C = None, T_num = None,
+                      P_min_bar = None, P_max_bar = None, P_num = None,
                       Fe3Fet_Liq = None, H2O_Liq = None, CO2_Liq = None,
                       Fe3Fet_init = None, H2O_init = None, CO2_init = None,
                       fO2_buffer = None, fO2_offset = None, i_max = 15, grid = True, refine = None,
                       Suppress = ['rutile', 'tridymite'], quiet_engine = True):
     """
-    Calculates a Phase Diagram (P-T grid) for a given bulk composition using MELTS or MAGEMinCalc 
+    The original phaseDiagram_calc (up to v1.3.10), kept for comparison and for one release.
+    For MELTS models phaseDiagram_calc now uses isobar chains (faster, no failed points in the
+    2026-12 tests); for MAGEMin and nGibbs models phaseDiagram_calc still calls this function.
+
+    Calculates a Phase Diagram (P-T grid) for a given bulk composition using MELTS or MAGEMinCalc
     via parallel processing.
 
     The function handles setting up the T-P grid, distributing calculations across multiple 
@@ -250,10 +258,10 @@ def phaseDiagram_calc(cores = None, Model = None, bulk = None, T_C = None, P_bar
             raise Warning("MELTS often fails to produce any results when no ferric Fe is included in the starting composition and an fO2 buffer is not set.")
 
     if T_min_C is not None:
-        T_C = np.linspace(T_min_C, T_max_C, T_num)
+        T_C = np.linspace(T_min_C, T_max_C, int(T_num))     # to_float made T_num a float
 
     if P_min_bar is not None:
-        P_bar = np.linspace(P_min_bar, P_max_bar, P_num)
+        P_bar = np.linspace(P_min_bar, P_max_bar, int(P_num))
 
     if grid is True:
         P, T = np.meshgrid(P_bar, T_C)
@@ -570,99 +578,279 @@ def phaseDiagram_calc(cores = None, Model = None, bulk = None, T_C = None, P_bar
 
     if refine is not None:
         for i in range(refine):
-            Combined = phaseDiagram_refine(Data = Combined, Model = Model, bulk = bulk, Fe3Fet_Liq=Fe3Fet_init, cores = cores,
+            Combined = phaseDiagram_refine_v1(Data = Combined, Model = Model, bulk = bulk, Fe3Fet_Liq=Fe3Fet_init, cores = cores,
                                         H2O_Liq=H2O_init, CO2_Liq=CO2_init, fO2_buffer=fO2_buffer, fO2_offset=fO2_offset, i_max = i_max,
                                         quiet_engine = quiet_engine)
 
     return Combined
 
 
-def phaseDiagram_calc_v2(cores=None, Model=None, bulk=None, T_C=None, P_bar=None,
-                          T_min_C=None, T_max_C=None, T_num=None,
-                          P_min_bar=None, P_max_bar=None, P_num=None,
-                          Fe3Fet_Liq=None, H2O_Liq=None, CO2_Liq=None,
-                          Fe3Fet_init=None, H2O_init=None, CO2_init=None,
-                          fO2_buffer=None, fO2_offset=None, grid=True,
-                          Suppress=['rutile', 'tridymite'], quiet_engine=True,
-                          max_tasks_per_worker=20, timeout=None, retry=True):
+# The worker side lives in _melts_worker.py so that a worker process does not import this module
+# (matplotlib, scipy and the path code); imported here under the names used below and in the tests.
+from petthermotools._melts_worker import (_PHASE_DIAGRAM_DEFAULT_SUPPRESS, _apply_suppress_to_node,
+                                          _isobar_chain_task)
+
+
+def _max_step_up(T_flat):
+    """The largest step up in T a chain takes from a melt-free point without a new process: one
+    step of the T grid (the smallest spacing of the T values), or 0 for a single temperature."""
+    T_unique = np.unique(np.round(np.asarray(T_flat, dtype=float), 6))
+    return float(np.min(np.diff(T_unique))) * 1.001 if len(T_unique) > 1 else 0.0
+
+
+def _isobar_segments(T_flat, P_flat, fO2_offsets, n_chains=None):
+    """Split the points into chains of adjacent isobars.
+
+    n_chains=None gives one chain per pressure; otherwise the pressures (ascending) are split into
+    `n_chains` contiguous blocks of near-equal size (np.array_split). The first isobar of a chain
+    runs from its hottest point down; each later one starts from whichever of its ends is nearer
+    in T to where the previous isobar finished (hottest end on a tie). On a regular grid that is a
+    serpentine -- hot->cold, cold->hot, ... -- so every step is one grid step in T or P and a
+    chain never jumps from cold to hot (see _isobar_chain_task).
+
+    Chosen 2026-12-12 over (a) a new process before every step up of more than one grid step,
+    melt or not, and (b) the same rule as here with each isobar's direction chosen to need the
+    fewest new processes: on five bulks plus a 25x25 KLB-1 grid, each with two refine passes, (a)
+    was 2-3x slower and (b) left more refined points with a higher G than a fresh engine finds
+    (hydrous rhyolite 31 vs 5). Returns [(segment_id, ((row, T_C, P_bar, fO2_offset), ...)), ...]."""
+    pressures = np.unique(P_flat)
+    blocks = ([[P] for P in pressures] if n_chains is None
+              else [b for b in np.array_split(pressures, min(int(n_chains), len(pressures))) if len(b)])
+    segments = []
+    for block in blocks:
+        points = []
+        for P in block:
+            rows = np.flatnonzero(P_flat == P)
+            rows = rows[np.argsort(-T_flat[rows], kind="stable")]          # hot -> cold
+            if points and abs(T_flat[rows[-1]] - points[-1][1]) < abs(T_flat[rows[0]] - points[-1][1]):
+                rows = rows[::-1]                                          # cold -> hot
+            points.extend((int(r), float(T_flat[r]), float(P), fO2_offsets[r]) for r in rows)
+        seg_id = f"P={block[0]:g}" if len(block) == 1 else f"P={block[0]:g}-{block[-1]:g}"
+        segments.append((seg_id, tuple(points)))
+    return segments
+
+
+def _run_isobar_chains(segments, *, cores, timeout, task_kwargs, on_result):
+    """Run every chain; `on_result(row, Results)` is called for each solved point.
+
+    A point that fails, stalls (Liq._check_not_stalled) or hangs for `timeout` s is skipped, and
+    the rest of its chain is solved in a new process. A chain that stops early (a big step up in
+    T from a melt-free point, see _isobar_chain_task) continues in a new process from the point
+    where it stopped. Either way the rest is queued as soon as the chain ends, not after the other
+    chains finish. Every attempt solves or skips at least one point, so this always ends.
+    Returns the skipped rows."""
+    done, skipped = set(), []
+    restarts = itertools.count(1)
+
+    def _capture(item):
+        Results, row = item
+        done.add(row)
+        on_result(row, Results)
+
+    def _rest_of_chain(res):
+        seg_id, points = res.index
+        todo = [p for p in points if p[0] not in done]
+        if todo and res.status is not TaskStatus.OK:
+            skipped.append(todo[0][0])                 # the point in flight when it failed
+            todo = todo[1:]
+        return [(f"{seg_id.split('#')[0]}#{next(restarts)}", tuple(todo))] if todo else []
+
+    longest = max(len(points) for _sid, points in segments)
+    run_tasks(_isobar_chain_task, segments, task_kwargs=task_kwargs, cores=cores,
+              timeout=timeout * longest + 60.0, stall_timeout=timeout, max_retries=0,
+              max_tasks_per_worker=1, on_progress=_capture, on_finalised=_rest_of_chain)
+    return skipped
+
+
+def _results_to_table(collected, n, Model):
+    """{row: equilibrate_MELTS Results} -> the stiched 'All' table with rows 0..n-1 (NaN where missing)."""
+    if not collected:
+        return pd.DataFrame({'H_J': np.full(n, np.nan)})
+    keys = list(dict.fromkeys(k for R in collected.values() for k in R))
+    final = {}
+    for key in keys:
+        parts = {row: R[key].iloc[0] for row, R in collected.items() if key in R}
+        final[key] = pd.DataFrame.from_dict(parts, orient="index").reindex(np.arange(n))
+    return stich(final, Model=Model)['All'].reindex(np.arange(n))
+
+
+def _phase_mass_columns(table):
+    return [c for c in table.columns if c.startswith('mass_g_') and '%' not in c and 'mole' not in c]
+
+
+def _unconverged(table):
+    """Boolean array: no result, the zero sentinel, or phase masses that do not add up to the
+    system mass (to 0.5 %; e.g. a 230 g assemblage from 100 g of bulk)."""
+    if 'H_J' not in table.columns:
+        return np.ones(len(table), dtype=bool)
+    bad = table['H_J'].isna() | (table['H_J'] == 0.0)
+    mcols = _phase_mass_columns(table)
+    if mcols and 'mass_g' in table.columns:
+        total = table[mcols].fillna(0.0).sum(axis=1)
+        bad |= (total - table['mass_g']).abs() > 0.005 * table['mass_g']
+    return bad.to_numpy()
+
+
+def _assemblages(table):
+    mcols = _phase_mass_columns(table)
+    M = table[mcols].fillna(0.0).to_numpy() > 0.0
+    names = np.array([c[len('mass_g_'):] for c in mcols])
+    return np.array([' '.join(sorted(names[m])) for m in M], dtype=object)
+
+
+def _gibbs_J(table, T_C):
+    return (table['H_J'] - (np.asarray(T_C) + 273.15) * table['S_J/K']).to_numpy()
+
+
+def _boundary_cells(table, T_flat, P_flat):
+    """Boolean array: converged grid points whose assemblage differs from a converged
+    T or P neighbour's (both points of each such pair)."""
+    ok = ~_unconverged(table)
+    Tu, Pu = np.unique(T_flat), np.unique(P_flat)
+    iT, iP = np.searchsorted(Tu, T_flat), np.searchsorted(Pu, P_flat)
+    A = np.full((len(Tu), len(Pu)), '', dtype=object)
+    V = np.zeros(A.shape, dtype=bool)
+    A[iT, iP] = _assemblages(table)
+    V[iT, iP] = ok
+    flag = np.zeros(A.shape, dtype=bool)
+    d = (A[1:, :] != A[:-1, :]) & V[1:, :] & V[:-1, :]
+    flag[1:, :] |= d
+    flag[:-1, :] |= d
+    d = (A[:, 1:] != A[:, :-1]) & V[:, 1:] & V[:, :-1]
+    flag[:, 1:] |= d
+    flag[:, :-1] |= d
+    return flag[iT, iP]
+
+
+def _replace_rows(table, new):
+    """Overwrite whole rows of `table` with `new` (aligned on the index), adding any new columns
+    (a phase that only appears in the replaced rows)."""
+    if not len(new):
+        return table
+    table = table.reindex(columns=table.columns.union(new.columns, sort=False))
+    table.loc[new.index, :] = np.nan
+    table.loc[new.index, new.columns] = new.to_numpy()
+    return table
+
+
+def phaseDiagram_calc(cores=None, Model=None, bulk=None, T_C=None, P_bar=None,
+                      T_min_C=None, T_max_C=None, T_num=None,
+                      P_min_bar=None, P_max_bar=None, P_num=None,
+                      Fe3Fet_Liq=None, H2O_Liq=None, CO2_Liq=None,
+                      Fe3Fet_init=None, H2O_init=None, CO2_init=None,
+                      fO2_buffer=None, fO2_offset=None, i_max=15, grid=True, refine=None,
+                      Suppress=['rutile', 'tridymite'], quiet_engine=True,
+                      max_tasks_per_worker=20, timeout=None, retry=True, recheck=False,
+                      isobars_per_chain=None):
     """
-    Experimental alternative to phaseDiagram_calc for the MELTS case:
-    calls equilibrate_multi_v2 directly (one call per batch of grid
-    points, fixed-reuse star pattern enabled by default, plus
-    same_bulk=True since every grid point shares one composition) instead
-    of path()/multi_path.
+    Calculates a phase diagram (the stable assemblage on a P-T grid) for one bulk composition,
+    using MELTS or MAGEMin, in parallel.
 
-    A phase diagram grid point is really just "the stable phase
-    assemblage for ONE composition at ONE (T, P)" -- exactly
-    equilibrate_multi's own native shape (one composition, many T/P
-    combinations), not a path at all. This skips path()/multi_path
-    entirely.
+    MELTS models: the isobars are split into one chain of adjacent isobars per worker process.
+    Each chain runs on one engine and walks its isobars one after the other, alternately from
+    high to low and from low to high temperature, so every grid point starts from its
+    neighbour's solved state. A chain never jumps more than one temperature step up from a
+    melt-free point (it continues in a new process instead): from a solid state hundreds of
+    degrees colder, MELTS can return a solid assemblage above the liquidus.
 
-    IMPORTANT, explicit correctness caveat (read before trusting reuse
-    here for real work): this session's own investigation found
-    equilibrate_multi's cross-row engine reuse (both the original chain-
-    based version and the star-pattern "fixed" v2) can land a DIFFERENT,
-    still-locally-valid-but-wrong-for-that-row phase assemblage for
-    compositions sitting near a real phase-equilibrium boundary -- see
-    MAINTENANCE_NOTES.md 2026-10-16/20. A phase diagram's entire PURPOSE
-    is to sample many points that straddle exactly those boundaries, so
-    this is closer to the worst case for that risk than almost any other
-    calculation in this package, not a low-risk case.
+    Why chain: the alphaMELTS C library keeps the last solved state per process, so every
+    calculation starts from whatever that process solved last. The previous version of this
+    function (now phaseDiagram_calc_v1) could start a point from a far-away one; when the engine
+    stalled or found a local minimum the result was a wrong assemblage or a melt fraction off by
+    up to 55 wt% (2026-12 comparisons on KG1, KLB-1, G2, basalt, gabbro and rhyolite bulks).
+    Starting from the neighbour keeps any such error close to the right answer.
 
-    `same_bulk=True` is used here specifically because every grid point
-    shares the exact same bulk composition by construction (a phase
-    diagram varies T/P only) -- a direct, controlled measurement
-    (MAINTENANCE_NOTES.md 2026-10-20, "digging into the
-    phaseDiagram_refine_v2 slowdown") found plain reuse alone flips the
-    reported phase assemblage at 17.4% of grid cells; `same_bulk` is one
-    mitigation for that, not a complete fix. Still an experiment, not a
-    trusted default.
+    Safety nets (MELTS models):
+    - a point that returns the previous point's phase masses unchanged at a new T counts as
+      failed (stalled engine; see Liq._check_not_stalled);
+    - a point that fails, stalls, or gives no result within `timeout` s is skipped and the rest
+      of its chain continues on a fresh engine;
+    - `retry`: failed points, and points whose phase masses do not add up to the system mass,
+      are solved once more with a fresh engine each;
+    - `recheck` (optional, slower): points whose assemblage differs from a grid neighbour's are
+      solved again with a fresh engine each, and the answer with the lower Gibbs energy is kept.
 
-    Same grid-construction inputs as phaseDiagram_calc (T_C/P_bar or
-    T_min_C/T_max_C/T_num + P_min_bar/P_max_bar/P_num, `grid`). Does NOT
-    reproduce phaseDiagram_calc's `i_max`-round retry heuristics, `refine`
-    pass, or nGibbs grid-sampling special case -- non-MELTS Models are
-    delegated to the real phaseDiagram_calc unchanged.
+    MAGEMin and nGibbs models are passed to phaseDiagram_calc_v1 unchanged.
 
-    Parameters unique to this version
-    ----------------------------------
-    max_tasks_per_worker : int, default 20
-        Passed straight to equilibrate_multi_v2 -- how many grid points one
-        worker process computes (reusing its MELTSdynamic trunk via
-        addNodeAfter(), fresh hop per point) before being retired and
-        replaced. This is the knob being tested for a speedup; see above
-        for the correctness caveat that comes with raising it above 1.
+    Parameters
+    ----------
+    cores : int, optional
+        The number of CPU cores for parallel processing. Defaults to all available cores.
+    Model : str, optional, default "MELTSv1.0.2"
+        The thermodynamic model (e.g., "MELTSv1.0.2", "pMELTS", "Green2025").
+    bulk : dict or pandas.Series
+        The bulk composition of the system (wt% oxides).
+    T_C, P_bar : array-like, optional
+        Explicit arrays of temperature (°C) and pressure (bar) values. If provided, they
+        override the min/max/num parameters.
+    T_min_C, T_max_C, T_num : float, float, int, optional
+        Minimum, maximum, and number of temperature points for the grid.
+    P_min_bar, P_max_bar, P_num : float, float, int, optional
+        Minimum, maximum, and number of pressure points for the grid.
+    Fe3Fet_init, H2O_init, CO2_init : float, optional
+        Initial Fe3+/ΣFe ratio, H2O (wt%) and CO2 (wt%) of the bulk system.
+    Fe3Fet_Liq, H2O_Liq, CO2_Liq : float, optional
+        **DEPRECATED**. Use `Fe3Fet_init`, `H2O_init`, `CO2_init` instead.
+    fO2_buffer : str, optional
+        Oxygen buffer to constrain redox state ("FMQ", "NNO" or "IW").
+    fO2_offset : float or array-like, optional
+        Offset from the fO2 buffer (log units): one value, or (MELTS) one per grid point.
+    i_max : int, optional, default 15
+        MAGEMin and nGibbs models only: the maximum number of rounds re-attempting missing
+        points. Not used for MELTS models (see `retry`).
+    grid : bool, optional, default True
+        If True, a full 2D T-P meshgrid is created. If False, T_C and P_bar must be 1D arrays
+        of the same length.
+    refine : int, optional
+        The number of times to run `phaseDiagram_refine` after the initial calculation to
+        improve phase boundary resolution.
+    Suppress : list of str or "All", optional, default ['rutile', 'tridymite']
+        Phases to exclude from the calculation.
+    quiet_engine : bool, default True
+        If True, redirects the MELTS engine's stdout/stderr to the null device during each
+        calculation (much faster). Set to False to inspect the raw engine output.
+    max_tasks_per_worker : int
+        No longer used (each chain runs on its own engine in its own worker process); kept so
+        existing calls keep working.
     timeout : float or None, default None
-        Passed straight to equilibrate_multi_v2; None resolves to its own
-        platform default (45s Windows / 20s macOS/Linux) -- phase-diagram
-        grid points are ordinary single-equilibrium-step calculations,
-        the same shape of work equilibrate_multi_v2 already defaults for.
+        MELTS models: seconds one grid point may take before it counts as hung. None: 45 s on
+        Windows, 20 s elsewhere.
     retry : bool, default True
-        If True (default), any grid point equilibrate_multi_v2 did not
-        return a result for (timeout or a genuine calculation error) is
-        retried EXACTLY ONCE, as a second equilibrate_multi_v2 call over
-        just the missing points -- not equilibrate_multi_v2's own built-in
-        timeout-only retry (which still applies within each of these two
-        calls), an extra outer round on top of it, covering calculation
-        errors too. Set False to see the first-pass result only.
+        MELTS models: solve failed points once more with a fresh engine each.
+    recheck : bool, default False
+        MELTS models: re-solve every point on an assemblage boundary with a fresh engine and
+        keep the lower-G answer. Costs about 10x the run time (21x21 grids with 4 workers:
+        3-9 s without, 45-125 s with). In the 2026-12-12 tests it changed nothing for
+        peridotites, basalts and G2, fixed 1 near-tie gabbro cell, and cut the doubtful cells
+        of a hydrous rhyolite from 19 to 10. Worth using for hydrous, near-solidus diagrams.
+        Only for grid=True (ignored otherwise).
+    isobars_per_chain : int or None, default None
+        MELTS models: how many adjacent isobars one worker process walks. None: the isobars
+        are split evenly into `cores` chains, so only `cores` worker processes are started
+        (fastest; the chain layout, and so the answer in near-tie cells, then depends on
+        `cores`). 1: one chain per isobar, independent of `cores` but slower (one process start
+        per isobar). Suppress="All" always uses 1, because the phases to suppress are found
+        per isobar.
 
     Returns
     -------
     pandas.DataFrame
-        Same shape as phaseDiagram_calc's own return: one row per
-        successfully calculated P-T grid point.
+        One row per grid point, sorted by T_C then P_bar. For MELTS models, points that never
+        converged are kept with NaN properties (phaseDiagram_refine needs every grid point
+        present).
     """
     if Model is None:
         Model = "MELTSv1.0.2"
 
-    if "MELTS" not in Model:
-        return phaseDiagram_calc(cores=cores, Model=Model, bulk=bulk, T_C=T_C, P_bar=P_bar,
-                                  T_min_C=T_min_C, T_max_C=T_max_C, T_num=T_num,
-                                  P_min_bar=P_min_bar, P_max_bar=P_max_bar, P_num=P_num,
-                                  Fe3Fet_Liq=Fe3Fet_Liq, H2O_Liq=H2O_Liq, CO2_Liq=CO2_Liq,
-                                  Fe3Fet_init=Fe3Fet_init, H2O_init=H2O_init, CO2_init=CO2_init,
-                                  fO2_buffer=fO2_buffer, fO2_offset=fO2_offset, grid=grid,
-                                  Suppress=Suppress, quiet_engine=quiet_engine)
+    if Model not in _MODEL_CODES:          # MAGEMin and nGibbs models (nGibbs names contain "MELTS")
+        return phaseDiagram_calc_v1(cores=cores, Model=Model, bulk=bulk, T_C=T_C, P_bar=P_bar,
+                                    T_min_C=T_min_C, T_max_C=T_max_C, T_num=T_num,
+                                    P_min_bar=P_min_bar, P_max_bar=P_max_bar, P_num=P_num,
+                                    Fe3Fet_Liq=Fe3Fet_Liq, H2O_Liq=H2O_Liq, CO2_Liq=CO2_Liq,
+                                    Fe3Fet_init=Fe3Fet_init, H2O_init=H2O_init, CO2_init=CO2_init,
+                                    fO2_buffer=fO2_buffer, fO2_offset=fO2_offset, i_max=i_max,
+                                    grid=grid, refine=refine, Suppress=Suppress,
+                                    quiet_engine=quiet_engine)
 
     T_C = check_array(to_float(T_C))
     T_min_C = check_array(to_float(T_min_C))
@@ -721,71 +909,90 @@ def phaseDiagram_calc_v2(cores=None, Model=None, bulk=None, T_C=None, P_bar=None
     P_flat = np.round(np.asarray(P).T.flatten(), 2)
     n = len(T_flat)
 
-    print(f"phaseDiagram_calc_v2: {n} grid points, equilibrate_multi_v2(max_tasks_per_worker="
-          f"{max_tasks_per_worker}, same_bulk=True) -- see this function's own docstring for the "
-          f"reuse-near-phase-boundary caveat before trusting this for real work.")
+    if timeout is None:
+        timeout = 45.0 if platform.system() == "Windows" else 20.0
 
-    # same_bulk=True is safe here specifically: every grid point shares the
-    # exact same `comp` dict (a phase diagram varies T/P only), which this
-    # function's own docstring explains is exactly the case equilibrate_multi_v2
-    # was given that option for.
-    Output = equilibrate_multi_v2(cores=cores, Model=Model, bulk=comp, T_C=T_flat, P_bar=P_flat,
-                                   fO2_buffer=fO2_buffer, fO2_offset=fO2_offset, Suppress=Suppress,
-                                   quiet_engine=quiet_engine, max_tasks_per_worker=max_tasks_per_worker,
-                                   timeout=timeout, same_bulk=True)
-    # equilibrate_multi_v2's own 'All' sheet already carries T_C/P_bar (from
-    # each point's own Conditions.temperature/pressure) -- no need to
-    # re-attach the grid coordinates separately. Final_Combined is pre-
-    # allocated with `index = np.arange(n)` (matching T_flat/P_flat's own
-    # order) and filled by `run_idx`, so a failed point's row stays at its
-    # own position as NaN -- EXCEPT equilibrate_multi's own stich() also
-    # drops any row where the engine itself returned the classic MELTS
-    # zero-sentinel (Conditions['h'] == 0.0 exactly, a genuine non-
-    # convergence that mp_utils sees as an ordinary "OK" result, not a
-    # failure, so it is never retried by equilibrate_multi's own internal
-    # retry). `drop(labels=...)` removes that row by its original index
-    # LABEL rather than renumbering what remains, so `.reindex(np.arange(n))`
-    # (not `.reset_index(drop=True)`, which would silently shift every row
-    # after the drop out of alignment with T_flat/P_flat) restores the full
-    # n-row shape with that point now a clean, ordinary-looking NaN row.
-    Combined = Output['All'].reindex(np.arange(n))
+    if isinstance(fO2_offset, np.ndarray):
+        if len(fO2_offset) == 1:
+            fO2_offsets = [float(fO2_offset[0])] * n
+        elif len(fO2_offset) == n:
+            fO2_offsets = [float(x) for x in fO2_offset]
+        else:
+            raise ValueError(f"fO2_offset must be one value or one per grid point ({n}), "
+                             f"not {len(fO2_offset)} values.")
+    else:
+        fO2_offsets = [None if fO2_offset is None else float(fO2_offset)] * n
 
-    failed_mask = Combined['H_J'].isna() if 'H_J' in Combined.columns else pd.Series(True, index=Combined.index)
-    n_failed = int(failed_mask.sum())
-    print(f"phaseDiagram_calc_v2: {n - n_failed}/{n} grid points converged on the first pass "
-          f"({n_failed} did not).")
+    n_isobars = len(np.unique(P_flat))
+    if isinstance(Suppress, str) and Suppress == "All":
+        n_chains = None                                      # one chain per isobar
+    elif isobars_per_chain is None:
+        n_chains = min(cores, n_isobars)
+    else:
+        n_chains = int(np.ceil(n_isobars / max(1, int(isobars_per_chain))))
+    segments = _isobar_segments(T_flat, P_flat, fO2_offsets, n_chains=n_chains)
+    print(f"phaseDiagram_calc:{n} grid points on {n_isobars} isobar(s) in {len(segments)} chain(s); "
+          f"each isobar is walked from high to low T, each chain on one engine.")
 
-    if retry and n_failed > 0:
-        retry_idx = Combined.index[failed_mask]
-        print(f"phaseDiagram_calc_v2: retrying {n_failed} failed/timed-out point(s) once...")
+    collected = {}
+    pbar = tqdm(total=n, desc="phaseDiagram_calc")
+
+    def _store(row, Results):
+        if row not in collected:
+            pbar.update(1)
+        collected[row] = Results
+
+    try:
+        skipped = _run_isobar_chains(segments, cores=cores, timeout=timeout, on_result=_store,
+                                     task_kwargs={'Model': Model, 'comp': comp, 'fO2_buffer': fO2_buffer,
+                                                  'Suppress': Suppress, 'quiet_engine': quiet_engine,
+                                                  'max_step_up': _max_step_up(T_flat)})
+    finally:
+        pbar.close()
+
+    Combined = _results_to_table(collected, n, Model)
+    failed = _unconverged(Combined)
+    print(f"phaseDiagram_calc:{n - int(failed.sum())}/{n} grid points converged in the isobar "
+          f"chains ({len(skipped)} skipped after a failed, stalled or hung calculation).")
+
+    def _fresh_engine_solve(rows):
+        """Solve grid points `rows` with one fresh engine each; table indexed by `rows`."""
+        offsets = None if fO2_offsets[0] is None else np.array([fO2_offsets[r] for r in rows])
         try:
-            # equilibrate_multi itself crashes (KeyError: 'Conditions') when
-            # EVERY point in a batch fails -- Final_Combined never gets any
-            # key populated, and stich()/stich_work() assumes 'Conditions'
-            # exists unconditionally. A real, pre-existing bug in that
-            # shipped function (Liq.py), not something this function can fix
-            # without touching it -- guarded here instead, since a
-            # genuinely all-unconvergeable retry batch is a real outcome
-            # (confirmed on an actual grid), not a hypothetical.
-            Output_retry = equilibrate_multi_v2(cores=cores, Model=Model, bulk=comp,
-                                                 T_C=T_flat[retry_idx], P_bar=P_flat[retry_idx],
-                                                 fO2_buffer=fO2_buffer, fO2_offset=fO2_offset,
-                                                 Suppress=Suppress, quiet_engine=quiet_engine,
-                                                 max_tasks_per_worker=max_tasks_per_worker, timeout=timeout,
-                                                 same_bulk=True)
-            # Same reindex (not reset_index) for the same reason as above, sized
-            # to the retry batch itself, then relabelled onto the ORIGINAL grid
-            # positions so Combined.update aligns correctly either way.
-            retry_df = Output_retry['All'].reindex(np.arange(len(retry_idx)))
-            retry_df.index = retry_idx
+            out = equilibrate_multi_v2(cores=cores, Model=Model, bulk=comp, T_C=T_flat[rows],
+                                       P_bar=P_flat[rows], fO2_buffer=fO2_buffer, fO2_offset=offsets,
+                                       Suppress=Suppress, quiet_engine=quiet_engine,
+                                       max_tasks_per_worker=1, timeout=timeout, same_bulk=True)
+            table = out['All'].reindex(np.arange(len(rows)))   # keeps the input order (stich keeps labels)
         except KeyError:
-            print("phaseDiagram_calc_v2: every retried point failed to converge "
-                  "(equilibrate_multi_v2 returned nothing) -- leaving them as NaN.")
-            retry_df = pd.DataFrame(index=retry_idx, columns=Combined.columns)
-        Combined.update(retry_df)   # fills only the still-missing cells, aligned by index+column
+            # equilibrate_multi raises KeyError('Conditions') when every point of a batch fails
+            table = pd.DataFrame({'H_J': np.full(len(rows), np.nan)})
+        table.index = rows
+        return table
 
-        n_recovered = n_failed - int(Combined['H_J'].isna().sum())
-        print(f"phaseDiagram_calc_v2: retry recovered {n_recovered}/{n_failed} point(s).")
+    if retry and failed.any():
+        rows = np.flatnonzero(failed)
+        print(f"phaseDiagram_calc:solving {len(rows)} failed point(s) again with a fresh engine each...")
+        new = _fresh_engine_solve(rows)
+        new = new[~_unconverged(new)]
+        Combined = _replace_rows(Combined, new)
+        print(f"phaseDiagram_calc:recovered {len(new)}/{len(rows)} point(s).")
+
+    if recheck and not grid:
+        print("phaseDiagram_calc:recheck needs grid=True; skipped.")
+    elif recheck:
+        rows = np.flatnonzero(_boundary_cells(Combined, T_flat, P_flat))
+        print(f"phaseDiagram_calc:rechecking {len(rows)} point(s) on assemblage boundaries "
+              f"with a fresh engine each...")
+        if len(rows):
+            new = _fresh_engine_solve(rows)
+            G_old = _gibbs_J(Combined.loc[rows], T_flat[rows])
+            G_new = _gibbs_J(new, T_flat[rows])
+            better = ~_unconverged(new) & (G_new < G_old - 1e-6)
+            changed = better & (_assemblages(new) != _assemblages(Combined.loc[rows]))
+            Combined = _replace_rows(Combined, new[better])
+            print(f"phaseDiagram_calc:recheck found a lower-G answer at {int(better.sum())} point(s) "
+                  f"({int(changed.sum())} with a different assemblage).")
 
     # Keep every grid point, including ones that never converged (NaN
     # properties) -- matching old phaseDiagram_calc's own actual contract
@@ -802,19 +1009,50 @@ def phaseDiagram_calc_v2(cores=None, Model=None, bulk=None, T_C=None, P_bar=None
     Combined['P_bar'] = np.round(P_flat, 2)
     Combined = Combined.sort_values(['T_C', 'P_bar']).reset_index(drop=True)
 
+    if refine is not None:
+        for _ in range(refine):
+            Combined = phaseDiagram_refine(Data=Combined, Model=Model, bulk=bulk, cores=cores,
+                                           Fe3Fet_Liq=Fe3Fet_init, H2O_Liq=H2O_init, CO2_Liq=CO2_init,
+                                           fO2_buffer=fO2_buffer, fO2_offset=fO2_offset,
+                                           quiet_engine=quiet_engine, timeout=timeout, retry=retry)
+
     return Combined
 
 
-def phaseDiagram_refine(Data = None, Model = None, bulk = None, Fe3Fet_Liq = None, H2O_Liq = None, CO2_Liq = None,
+def phaseDiagram_calc_v2(cores=None, Model=None, bulk=None, T_C=None, P_bar=None,
+                          T_min_C=None, T_max_C=None, T_num=None,
+                          P_min_bar=None, P_max_bar=None, P_num=None,
+                          Fe3Fet_Liq=None, H2O_Liq=None, CO2_Liq=None,
+                          Fe3Fet_init=None, H2O_init=None, CO2_init=None,
+                          fO2_buffer=None, fO2_offset=None, grid=True,
+                          Suppress=['rutile', 'tridymite'], quiet_engine=True,
+                          max_tasks_per_worker=20, timeout=None, retry=True, recheck=False,
+                          isobars_per_chain=None):
+    """Former name of phaseDiagram_calc (same calculation), kept so existing calls keep working."""
+    return phaseDiagram_calc(cores=cores, Model=Model, bulk=bulk, T_C=T_C, P_bar=P_bar,
+                             T_min_C=T_min_C, T_max_C=T_max_C, T_num=T_num,
+                             P_min_bar=P_min_bar, P_max_bar=P_max_bar, P_num=P_num,
+                             Fe3Fet_Liq=Fe3Fet_Liq, H2O_Liq=H2O_Liq, CO2_Liq=CO2_Liq,
+                             Fe3Fet_init=Fe3Fet_init, H2O_init=H2O_init, CO2_init=CO2_init,
+                             fO2_buffer=fO2_buffer, fO2_offset=fO2_offset, grid=grid,
+                             Suppress=Suppress, quiet_engine=quiet_engine,
+                             max_tasks_per_worker=max_tasks_per_worker, timeout=timeout,
+                             retry=retry, recheck=recheck, isobars_per_chain=isobars_per_chain)
+
+
+def phaseDiagram_refine_v1(Data = None, Model = None, bulk = None, Fe3Fet_Liq = None, H2O_Liq = None, CO2_Liq = None,
                         fO2_buffer = None, fO2_offset = None, i_max = 15, cores = None, quiet_engine = True):
     """
-    Refines an existing Phase Diagram calculation by identifying and calculating new P-T points 
+    The original phaseDiagram_refine (up to v1.3.10), kept for one release: recalculates with
+    phaseDiagram_calc_v1. phaseDiagram_refine now recalculates with phaseDiagram_calc.
+
+    Refines an existing Phase Diagram calculation by identifying and calculating new P-T points
     near inferred phase boundaries.
 
-    The function first generates a finer grid of P and T points. It then uses the phase assemblage 
-    information from the existing `Data` to interpolate values where phase assemblages are 
-    homogeneous, and flags points where the phase assemblage changes (i.e., near phase boundaries) 
-    for re-calculation using `phaseDiagram_calc`.
+    The function first generates a finer grid of P and T points. It then uses the phase assemblage
+    information from the existing `Data` to interpolate values where phase assemblages are
+    homogeneous, and flags points where the phase assemblage changes (i.e., near phase boundaries)
+    for re-calculation using `phaseDiagram_calc_v1`.
 
     Parameters:
     -----------
@@ -831,9 +1069,9 @@ def phaseDiagram_refine(Data = None, Model = None, bulk = None, Fe3Fet_Liq = Non
     fO2_offset : float, optional
         Offset to the $\text{f}\text{O}_2$ buffer value (log units).
     i_max : int, optional, default 15
-        The maximum number of attempts for the sub-call to `phaseDiagram_calc` to resolve new points.
+        The maximum number of attempts for the sub-call to `phaseDiagram_calc_v1` to resolve new points.
     quiet_engine : bool, default True
-        Passed through to the `phaseDiagram_calc` sub-call; if True, redirects the MELTS engine's
+        Passed through to the `phaseDiagram_calc_v1` sub-call; if True, redirects the MELTS engine's
         stdout/stderr to the null device for the duration of each calculation. Set to False to
         inspect the raw engine output for debugging purposes.
 
@@ -988,7 +1226,7 @@ def phaseDiagram_refine(Data = None, Model = None, bulk = None, Fe3Fet_Liq = Non
         matching_df = matching_df.loc[np.where(matching_df['H_J'] != 0.0)[0],:]
         matching_df = matching_df.reset_index(drop = True)
 
-    New = phaseDiagram_calc(cores = cores,
+    New = phaseDiagram_calc_v1(cores = cores,
                             Model = Model, bulk = bulk, T_C = T_C, P_bar = P_bar,
                             Fe3Fet_init = Fe3Fet_Liq, H2O_init = H2O_Liq, CO2_init = CO2_Liq,
                             fO2_buffer = fO2_buffer, fO2_offset = fO2_offset, i_max = i_max, grid = False,
@@ -1011,28 +1249,45 @@ def phaseDiagram_refine(Data = None, Model = None, bulk = None, Fe3Fet_Liq = Non
     return out
 
 
-def phaseDiagram_refine_v2(Data=None, Model=None, bulk=None, Fe3Fet_Liq=None, H2O_Liq=None, CO2_Liq=None,
-                            fO2_buffer=None, fO2_offset=None, i_max=15, cores=None, quiet_engine=True,
-                            max_tasks_per_worker=20, timeout=None, retry=True):
+def phaseDiagram_refine(Data=None, Model=None, bulk=None, Fe3Fet_Liq=None, H2O_Liq=None, CO2_Liq=None,
+                        fO2_buffer=None, fO2_offset=None, i_max=15, cores=None, quiet_engine=True,
+                        max_tasks_per_worker=20, timeout=None, retry=True):
     """
-    phaseDiagram_refine's own logic (identify a finer grid, interpolate
-    homogeneous regions, recalculate only points near a detected phase
-    boundary), but calling phaseDiagram_calc_v2 for that recalculation
-    instead of phaseDiagram_calc.
+    Refines an existing phase diagram by calculating new P-T points near inferred phase
+    boundaries.
 
-    Needed for a FAIR v1-vs-v2 comparison once `refine` is involved:
-    phaseDiagram_refine always calls phaseDiagram_calc internally for new
-    points, hardcoded, regardless of which function produced `Data` --
-    refining a phaseDiagram_calc_v2 grid with phaseDiagram_refine would
-    silently fall back to phaseDiagram_calc's own engine-reuse behaviour
-    (none) for every boundary point, which is not a test of the v2
-    approach end-to-end. The grid-doubling/interpolation/boundary-
-    detection logic below is copied verbatim from phaseDiagram_refine,
-    with ONLY the final recalculation call swapped.
+    The grid spacing is halved in T and P. New points whose neighbours in `Data` all have the
+    same assemblage are interpolated; points between different assemblages (near a phase
+    boundary), and points of `Data` that never converged, are calculated with phaseDiagram_calc.
 
-    `i_max` is accepted for signature parity with phaseDiagram_refine but
-    unused here -- phaseDiagram_calc_v2 has its own `retry` (bounded to
-    exactly one extra round, not an i_max-round loop).
+    Parameters
+    ----------
+    Data : pandas.DataFrame
+        The existing phase diagram (output of `phaseDiagram_calc`).
+    Model : str
+        The thermodynamic model used for the initial calculation.
+    bulk : dict or pandas.Series
+        The bulk composition of the system.
+    Fe3Fet_Liq, H2O_Liq, CO2_Liq : float, optional
+        Initial Fe3+/ΣFe, H2O and CO2 of the system used for the calculation.
+    fO2_buffer : str, optional
+        Oxygen buffer used for the calculation.
+    fO2_offset : float, optional
+        Offset from the fO2 buffer (log units).
+    i_max : int, optional, default 15
+        Passed to phaseDiagram_calc (MAGEMin and nGibbs models only).
+    cores : int, optional
+        The number of CPU cores for parallel processing.
+    quiet_engine : bool, default True
+        Passed to phaseDiagram_calc.
+    max_tasks_per_worker, timeout, retry
+        Passed to phaseDiagram_calc (MELTS models).
+
+    Returns
+    -------
+    pandas.DataFrame
+        The original data, the interpolated points and the newly calculated points, sorted by
+        T_C then P_bar.
     """
     Combined = Data.copy()
 
@@ -1043,97 +1298,53 @@ def phaseDiagram_refine_v2(Data=None, Model=None, bulk=None, Fe3Fet_Liq=None, H2
     P_bar_new = np.round(np.linspace(np.nanmin(P_bar), np.nanmax(P_bar), 2 * len(P_bar) - 1), 2)
 
     T, P = np.meshgrid(T_C_new, P_bar_new)
-
-    def combine_headers(row):
-        return ','.join([col[5:] for col in Combined.loc[:, Combined.columns.str.contains('mass_g_')].columns
-                          if row[col] > 0.0 and not pd.isna(row[col])])
-
-    Combined['PhaseResults'] = Combined.apply(combine_headers, axis=1).tolist()
-
-    unique_combined_T_C = set(np.round(Combined['T_C'].unique(), 2))
-    unique_combined_P_bar = set(np.round(Combined['P_bar'].unique(), 2))
-
     flattened_T = np.round(T.flatten(), 2)
     flattened_P = np.round(P.flatten(), 2)
 
-    matching_df = Data.copy()
-    T_C = []
-    P_bar = []
-    A = None
-    for i in range(len(flattened_T)):
-        if flattened_T[i] in unique_combined_T_C and flattened_P[i] in unique_combined_P_bar:
+    # Same selection as phaseDiagram_refine_v1, with the lookups built once: v1 searches the
+    # whole table for every neighbour and re-stacks the growing array for every interpolated
+    # point, which took ~16 s of a 27 s second refine pass on a 61x41 KLB-1 grid.
+    #
+    # Assemblage of each existing row ('' when no phase has mass, e.g. a failed point).
+    mass_cols = [c for c in Combined.columns if 'mass_g_' in c]
+    has_phase = np.nan_to_num(Combined[mass_cols].to_numpy(dtype=float), nan=0.0) > 0.0
+    names = np.array([c[5:] for c in mass_cols], dtype=object)
+    assemblage = [','.join(names[m]) for m in has_phase]
+
+    row_of = {}                                  # (T_C, P_bar) -> first row with those values
+    for r, key in enumerate(zip(Combined['T_C'].to_numpy(), Combined['P_bar'].to_numpy())):
+        row_of.setdefault(key, r)
+
+    old_T = set(np.round(Combined['T_C'].unique(), 2))
+    old_P = set(np.round(Combined['P_bar'].unique(), 2))
+    new_T, new_P = np.unique(flattened_T), np.unique(flattened_P)
+    pos_T = {v: k for k, v in enumerate(new_T)}
+    pos_P = {v: k for k, v in enumerate(new_P)}
+
+    values = Data.to_numpy()
+    iT, iP = Data.columns.get_loc('T_C'), Data.columns.get_loc('P_bar')
+    interpolated, T_C, P_bar = [], [], []
+    for fT, fP in zip(flattened_T, flattened_P):
+        T_known, P_known = fT in old_T, fP in old_P
+        if T_known and P_known:
             continue
-        elif flattened_T[i] in unique_combined_T_C and flattened_P[i] not in unique_combined_P_bar:
-            sorted_arr = np.sort(np.unique(flattened_P))
-            idx = np.searchsorted(sorted_arr, flattened_P[i])
-            below = sorted_arr[idx - 1]
-            above = sorted_arr[idx + 1]
+        # neighbours in the existing grid: 2 along an isotherm or isobar, 4 at a cell centre
+        Tn = (fT,) if T_known else (new_T[pos_T[fT] - 1], new_T[pos_T[fT] + 1])
+        Pn = (fP,) if P_known else (new_P[pos_P[fP] - 1], new_P[pos_P[fP] + 1])
+        rows = [row_of[(t, p)] for p in Pn for t in Tn]
+        if len({assemblage[r] for r in rows}) == 1:          # all the same: interpolate
+            row = values[rows[0]]
+            for r in rows[1:]:
+                row = row + values[r]
+            row = row / len(rows)
+            row[iT], row[iP] = fT, fP
+            interpolated.append(row)
+        else:                                                 # a phase boundary: calculate
+            T_C.append(fT)
+            P_bar.append(fP)
 
-            if Combined['PhaseResults'].iloc[np.where((Combined['T_C'].values == flattened_T[i]) & (Combined['P_bar'].values == below))[0][0]] == Combined['PhaseResults'].iloc[np.where((Combined['T_C'].values == flattened_T[i]) & (Combined['P_bar'].values == above))[0][0]]:
-                if A is None:
-                    A = (matching_df.iloc[np.where((Combined['T_C'].values == flattened_T[i]) & (Combined['P_bar'].values == below))[0][0], :].values + matching_df.iloc[np.where((Combined['T_C'].values == flattened_T[i]) & (Combined['P_bar'].values == above))[0][0], :].values) / 2
-                    A[0] = flattened_T[i]
-                    A[1] = flattened_P[i]
-                else:
-                    B = (matching_df.iloc[np.where((Combined['T_C'].values == flattened_T[i]) & (Combined['P_bar'].values == below))[0][0], :].values + matching_df.iloc[np.where((Combined['T_C'].values == flattened_T[i]) & (Combined['P_bar'].values == above))[0][0], :].values) / 2
-                    B[0] = flattened_T[i]
-                    B[1] = flattened_P[i]
-                    A = np.vstack((A, B))
-            else:
-                T_C.append(flattened_T[i])
-                P_bar.append(flattened_P[i])
-        elif flattened_T[i] not in unique_combined_T_C and flattened_P[i] in unique_combined_P_bar:
-            sorted_arr = np.sort(np.unique(flattened_T))
-            idx = np.searchsorted(sorted_arr, flattened_T[i])
-            below = sorted_arr[idx - 1]
-            above = sorted_arr[idx + 1]
-
-            if Combined['PhaseResults'].iloc[np.where((Combined['T_C'].values == below) & (Combined['P_bar'].values == flattened_P[i]))[0][0]] == Combined['PhaseResults'].iloc[np.where((Combined['T_C'].values == above) & (Combined['P_bar'].values == flattened_P[i]))[0][0]]:
-                if A is None:
-                    A = (matching_df.iloc[np.where((Combined['T_C'].values == below) & (Combined['P_bar'].values == flattened_P[i]))[0][0], :].values + matching_df.iloc[np.where((Combined['T_C'].values == above) & (Combined['P_bar'].values == flattened_P[i]))[0][0], :].values) / 2
-                    A[0] = flattened_T[i]
-                    A[1] = flattened_P[i]
-                else:
-                    B = (matching_df.iloc[np.where((Combined['T_C'].values == below) & (Combined['P_bar'].values == flattened_P[i]))[0][0], :].values + matching_df.iloc[np.where((Combined['T_C'].values == above) & (Combined['P_bar'].values == flattened_P[i]))[0][0], :].values) / 2
-                    B[0] = flattened_T[i]
-                    B[1] = flattened_P[i]
-                    A = np.vstack((A, B))
-            else:
-                T_C.append(flattened_T[i])
-                P_bar.append(flattened_P[i])
-        else:
-            sorted_arr = np.sort(np.unique(flattened_T))
-            idx = np.searchsorted(sorted_arr, flattened_T[i])
-            below_T = sorted_arr[idx - 1]
-            above_T = sorted_arr[idx + 1]
-
-            sorted_arr = np.sort(np.unique(flattened_P))
-            idx = np.searchsorted(sorted_arr, flattened_P[i])
-            below_P = sorted_arr[idx - 1]
-            above_P = sorted_arr[idx + 1]
-
-            index_1 = np.where((Combined['T_C'].values == below_T) & (Combined['P_bar'].values == below_P))[0][0]
-            index_2 = np.where((Combined['T_C'].values == above_T) & (Combined['P_bar'].values == below_P))[0][0]
-            index_3 = np.where((Combined['T_C'].values == below_T) & (Combined['P_bar'].values == above_P))[0][0]
-            index_4 = np.where((Combined['T_C'].values == above_T) & (Combined['P_bar'].values == above_P))[0][0]
-
-            if Combined['PhaseResults'].loc[index_1] == Combined['PhaseResults'].loc[index_2] == Combined['PhaseResults'].loc[index_3] == Combined['PhaseResults'].loc[index_4]:
-                if A is None:
-                    A = (matching_df.iloc[index_1, :] + matching_df.iloc[index_2, :] + matching_df.iloc[index_3, :] + matching_df.iloc[index_4, :]) / 4
-                    A["T_C"] = flattened_T[i]
-                    A["P_bar"] = flattened_P[i]
-                else:
-                    B = (matching_df.iloc[index_1, :] + matching_df.iloc[index_2, :] + matching_df.iloc[index_3, :] + matching_df.iloc[index_4, :]) / 4
-                    B["T_C"] = flattened_T[i]
-                    B["P_bar"] = flattened_P[i]
-                    A = np.vstack((A, B))
-            else:
-                T_C.append(flattened_T[i])
-                P_bar.append(flattened_P[i])
-
-    B = matching_df.values
-    C = np.concatenate((A, B))
-    matching_df = pd.DataFrame(columns=list(matching_df.keys()), data=C)
+    data = np.concatenate((np.vstack(interpolated), values)) if interpolated else values
+    matching_df = pd.DataFrame(columns=list(Data.columns), data=data)
 
     matching_df['T_C'] = np.round(matching_df['T_C'], 2)
     matching_df['P_bar'] = np.round(matching_df['P_bar'], 2)
@@ -1144,14 +1355,12 @@ def phaseDiagram_refine_v2(Data=None, Model=None, bulk=None, Fe3Fet_Liq=None, H2
     T_C = np.array(T_C)
     P_bar = np.array(P_bar)
 
-    print(f"phaseDiagram_refine_v2: recalculating {len(T_C)} boundary point(s) via "
-          f"phaseDiagram_calc_v2, interpolating {len(matching_df) - len(Data)} homogeneous point(s).")
+    print(f"phaseDiagram_refine: recalculating {len(T_C)} boundary point(s), "
+          f"interpolating {len(matching_df) - len(Data)} homogeneous point(s).")
 
     if "MELTS" in Model:
-        # NaN is phaseDiagram_calc_v2's own non-convergence marker (it
-        # keeps every grid point rather than dropping one) -- treated
-        # identically to the old 0.0 zero-sentinel here, since both mean
-        # "never actually computed".
+        # NaN is phaseDiagram_calc's non-convergence marker (it keeps every grid point rather
+        # than dropping one); 0.0 is phaseDiagram_calc_v1's. Both mean "never computed".
         not_converged = matching_df['H_J'].isna() | (matching_df['H_J'] == 0.0)
         idx_add = np.where(not_converged)[0]
         T_C = np.round(np.concatenate((T_C, matching_df.loc[idx_add, 'T_C'].values)), 2)
@@ -1159,10 +1368,11 @@ def phaseDiagram_refine_v2(Data=None, Model=None, bulk=None, Fe3Fet_Liq=None, H2
         matching_df = matching_df.loc[np.where(~not_converged)[0], :]
         matching_df = matching_df.reset_index(drop=True)
 
-    New = phaseDiagram_calc_v2(cores=cores, Model=Model, bulk=bulk, T_C=T_C, P_bar=P_bar, grid=False,
-                                Fe3Fet_init=Fe3Fet_Liq, H2O_init=H2O_Liq, CO2_init=CO2_Liq,
-                                fO2_buffer=fO2_buffer, fO2_offset=fO2_offset, quiet_engine=quiet_engine,
-                                max_tasks_per_worker=max_tasks_per_worker, timeout=timeout, retry=retry)
+    New = phaseDiagram_calc(cores=cores, Model=Model, bulk=bulk, T_C=T_C, P_bar=P_bar, grid=False,
+                            Fe3Fet_init=Fe3Fet_Liq, H2O_init=H2O_Liq, CO2_init=CO2_Liq,
+                            fO2_buffer=fO2_buffer, fO2_offset=fO2_offset, i_max=i_max,
+                            quiet_engine=quiet_engine, max_tasks_per_worker=max_tasks_per_worker,
+                            timeout=timeout, retry=retry)
 
     out = pd.concat([New, matching_df])
     out['T_C'] = np.round(out['T_C'], 2)
@@ -1172,6 +1382,10 @@ def phaseDiagram_refine_v2(Data=None, Model=None, bulk=None, Fe3Fet_Liq=None, H2
     out = out.dropna(subset=['T_C'])
 
     return out
+
+
+# Former name of phaseDiagram_refine (same calculation), kept so existing calls keep working.
+phaseDiagram_refine_v2 = phaseDiagram_refine
 
 
 def animate_phaseDiagram(base_kwargs, frame_kwargs, P_units="bar", T_units="C",

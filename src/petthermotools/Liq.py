@@ -191,23 +191,38 @@ _cached_equilibrate_v2_trunk_model = None   # _equilibrate_task_v2's own docstri
 _cached_equilibrate_v2_trunk_bulk = None    # the exact comp dict the trunk's bulk composition was
                                              # set from, when same_bulk=True -- see that option's
                                              # own comment below for why this is checked every task.
+_last_equilibrate_v2_result = None          # (T_C, P_bar, comp, signature) of the last successful
+                                             # result in this worker -- see _result_signature.
 
 
-def _bulk_list_from_comp(comp):
-    """Same comp-dict -> normalised 19-element MELTS bulk list conversion
-    as equilibrate_MELTS's own (MELTS.py) -- duplicated here (not
-    imported) because it's two lines and the alternative is a shared
-    helper neither function currently has; see GenFuncs/MAINTENANCE_NOTES
-    for that as a flagged future refactor, not done here."""
-    if type(comp) == list:
-        bulk = comp.copy()
-    else:
-        bulk = [comp['SiO2_Liq'], comp['TiO2_Liq'], comp['Al2O3_Liq'],
-                comp['Fe3Fet_Liq']*((159.69/2)/71.844)*comp['FeOt_Liq'], comp['Cr2O3_Liq'],
-                (1 - comp['Fe3Fet_Liq'])*comp['FeOt_Liq'], comp['MnO_Liq'], comp['MgO_Liq'], 0.0, 0.0,
-                comp['CaO_Liq'], comp['Na2O_Liq'], comp['K2O_Liq'], comp['P2O5_Liq'], comp['H2O_Liq'],
-                comp['CO2_Liq'], 0.0, 0.0, 0.0]
-    return list(100*np.array(bulk)/np.sum(bulk))
+# _result_signature and _bulk_list_from_comp live in _melts_worker.py (which phaseDiagram_calc's
+# workers import without the rest of this module) and are re-exported here for this module's own use.
+from petthermotools._melts_worker import _result_signature, _repeats_signature, _bulk_list_from_comp
+
+
+def _check_not_stalled(task, Results):
+    """Raise if this result is the previous result of this worker, unchanged.
+
+    The alphaMELTS C library keeps the last solved state per PROCESS (MELTSdynamic nodes only
+    pass bulk, T and P into it), so every calculation in a worker starts from the last point
+    that worker solved, whatever node it is run on. Occasionally calcEquilibriumState reports
+    success without moving from that starting state: the result then repeats the previous
+    point's phase masses (to ~1e-8 relative), with only H/S re-evaluated at the new T/P
+    (found 2026-12-09; e.g. KG1 1225-1425 C / 22-29 kbar all returning 1.30 g melt + garnet).
+    A genuine multi-phase equilibrium cannot repeat its phase masses to 1e-6 at a different
+    T, P or bulk, so this is treated as a failure: raising retires the worker, and the point
+    can be retried in a clean process."""
+    global _last_equilibrate_v2_result
+    sig = _result_signature(Results)
+    last = _last_equilibrate_v2_result
+    if sig is not None and last is not None and last[3] is not None:
+        T0, P0, comp0, sig0 = last
+        moved = (task.T_C != T0) or (task.P_bar != P0) or (task.comp != comp0)
+        if moved and _repeats_signature(sig, sig0):
+            raise RuntimeError(f"equilibrate_MELTS returned the previous point's state unchanged at "
+                               f"P={task.P_bar} bar, T={task.T_C} C (previous point P={P0} bar, "
+                               f"T={T0} C) -- the engine stalled; not a valid equilibrium")
+    _last_equilibrate_v2_result = (task.T_C, task.P_bar, task.comp, sig)
 
 
 def _equilibrate_task_v2(q, task, *, Model = None, fO2_buffer = None,
@@ -249,9 +264,14 @@ def _equilibrate_task_v2(q, task, *, Model = None, fO2_buffer = None,
     unconditionally, regardless of how the call went. This is the reverse
     of _equilibrate_task's own convention ("cache the object actually
     passed to equilibrate_MELTS") -- here that object is deliberately
-    NEVER cached, only the untouched ancestor it was hopped from, so every
-    row's calcEquilibriumState() always starts with no memory of any other
-    row, by construction, not by convention.
+    NEVER cached, only the untouched ancestor it was hopped from.
+
+    CORRECTION (2026-12-09): this does NOT give each row a fresh start. The
+    alphaMELTS C library holds the last solved state per process (nodes only
+    pass bulk, T and P into it), so every row still starts from the last row
+    this worker solved -- which can be any grid point, far away in T/P. When
+    calcEquilibriumState stalls it reports success with that starting state
+    unchanged; _check_not_stalled catches the exact-repeat case.
 
     A side effect of `working` always being discarded: computing Affinity
     is now structurally safe to do unconditionally (nothing it mutates can
@@ -324,6 +344,8 @@ def _equilibrate_task_v2(q, task, *, Model = None, fO2_buffer = None,
     if not Results:
         raise RuntimeError(f"equilibrate_MELTS did not converge at P={task.P_bar} bar, "
                             f"T={task.T_C} C (empty result)")
+
+    _check_not_stalled(task, Results)
 
     # Re-cache the STABLE TRUNK -- deliberately NOT `working`, which now
     # carries this row's own equilibrated state. This is what keeps every

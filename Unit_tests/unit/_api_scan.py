@@ -16,6 +16,7 @@ Workshops/, docs/teaching_materials/ and docs/PaperFigures/. Notebooks listed in
 docs/conf.py `exclude_patterns` are retired and not checked.
 """
 import ast
+import enum
 import fnmatch
 import inspect
 import json
@@ -301,7 +302,10 @@ def public_surface(ptt):
                  "origin": "own" if package in ("petthermotools", "builtins") else "external"}
         if kind == "other":
             entry["type"] = type(obj).__name__
-        if kind in ("function", "class") and package == "petthermotools":
+        # An Enum's call signature is the enum machinery's, and differs between Python versions
+        # (3.11 added `boundary`), so it is not recorded.
+        is_enum = inspect.isclass(obj) and issubclass(obj, enum.Enum)
+        if kind in ("function", "class") and package == "petthermotools" and not is_enum:
             try:
                 entry["parameters"] = [encode_param(p) for p in inspect.signature(obj).parameters.values()]
             except (TypeError, ValueError):

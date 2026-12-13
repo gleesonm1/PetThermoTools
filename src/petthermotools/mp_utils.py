@@ -2,15 +2,10 @@
 mp_utils.py -- a shared multiprocessing supervisor for PetThermoTools's
 "one task = one freshly-initialised engine process" calculations.
 
-STATUS: standalone sketch, not wired into anything yet. Nothing in the rest
-of the package imports this module. It is the concrete form of the Part (ii)
-#1 "persistent worker pool" item from the cleanup plan, written so its
-structure can be read and exercised in isolation (see the toy example in
-``if __name__ == "__main__":`` at the bottom, and the illustrative
-``# multi_path, sketched against run_tasks`` section) before any of
-multi_path / equilibrate_multi / findCO2_multi / findLiq_multi /
-mineral_cosaturation / AdiabaticDecompressionMelting / phaseDiagram_calc are
-changed to use it.
+Used by the _v2 batch functions (multi_path, equilibrate_multi_v2, findLiq_multi,
+saturation_pressure_v2, phaseDiagram_calc, ...). It is the concrete form of
+the Part (ii) #1 "persistent worker pool" item from the cleanup plan; a toy,
+MELTS-free smoke test is in ``if __name__ == "__main__":`` at the bottom.
 
 Design constraint this preserves: the alphaMELTS C library cannot be
 reinitialised in-process after a failure, so a worker that fails or times
@@ -26,7 +21,11 @@ import traceback
 import multiprocessing as mp
 from dataclasses import dataclass
 from enum import Enum
-from queue import Empty
+import queue
+import threading
+from collections import deque
+from multiprocessing import connection as mp_connection
+from multiprocessing.reduction import ForkingPickler
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 
@@ -43,16 +42,15 @@ def _describe_exception(exc):
     where = f" ({os.path.basename(tb[-1].filename)}, line {tb[-1].lineno}, in {tb[-1].name})" if tb else ""
     return f"{type(exc).__name__}: {exc}{where}"
 
-# Tags used on the single shared results queue to distinguish supervisor
-# bookkeeping messages from a task's own progress reports. task_fn never
-# sees or produces these tags itself -- see _ProgressProxy below.
-_STARTED = "__mp_utils_started__"
-_DONE = "__mp_utils_done__"
+# Message tags on a worker's pipe. task_fn never sees or produces these itself -- see
+# _ProgressProxy below.
+#   worker -> supervisor: (_READY,)  (_PROGRESS, item)  (_DONE, status, error, retiring)
+#   supervisor -> worker: (_TASK, index)  (_SHUTDOWN,)
+_READY = "__mp_utils_ready__"
 _PROGRESS = "__mp_utils_progress__"
-
-# Placed on the task queue to tell an idle worker "no more work, exit
-# cleanly" -- identity-checked, so it can never collide with a real index.
-_SHUTDOWN = object()
+_DONE = "__mp_utils_done__"
+_TASK = "__mp_utils_task__"
+_SHUTDOWN = "__mp_utils_shutdown__"
 
 
 class TaskStatus(str, Enum):
@@ -77,96 +75,130 @@ class _Tracked:
     index: Any
     process: Any
     started: float
-    last_activity: float  # updated on _STARTED and on every _PROGRESS item
+    last_activity: float  # updated when the task is sent and on every _PROGRESS item
+
+
+@dataclass
+class _Worker:
+    """Supervisor-side bookkeeping for one worker process and its private pipe."""
+    process: Any
+    conn: Any
+    since: float               # when it was started (booting) or said it was retiring
+    state: str = "booting"     # booting -> idle <-> busy -> retiring
+
+
+class _Sender:
+    """
+    Sends a worker's messages to the supervisor over the worker's own pipe, in order, from a
+    background thread, so the task can carry on computing while a large result is written.
+
+    Messages are pickled in the caller's thread (so an unpicklable result raises inside task_fn
+    and is reported as CRASHED, instead of being lost in a background thread). The pipe belongs to
+    this worker alone: if the process is killed in the middle of a message, only this pipe is
+    broken, and the supervisor sees end-of-file on it -- nothing shared is left locked.
+    """
+
+    def __init__(self, conn):
+        self._conn = conn
+        self._queue = queue.Queue()
+        self._error = None
+        self._thread = threading.Thread(target=self._run, name="mp_utils-sender", daemon=True)
+        self._thread.start()
+
+    def send(self, obj):
+        if self._error is not None:
+            raise self._error
+        self._queue.put(bytes(ForkingPickler.dumps(obj)))
+
+    def _run(self):
+        while True:
+            data = self._queue.get()
+            if data is None:
+                return
+            try:
+                self._conn.send_bytes(data)
+            except OSError as exc:       # supervisor gone; nothing left to report to
+                self._error = exc
+                return
+
+    def close(self):
+        """Send everything still queued, then stop the thread."""
+        self._queue.put(None)
+        self._thread.join()
 
 
 class _ProgressProxy:
     """
-    What `task_fn` actually gets instead of the raw results_queue: something
-    that looks like a queue (``.put(item)``) but transparently tags every
-    item with this task's pid/index before it goes on the wire, so the
-    supervisor can always attribute a progress message to the right task
-    for stall-detection -- regardless of whatever format task_fn itself
-    chooses to put() (path_MELTS's `[run_index, step_i, data]`, this
-    module's own toy `("progress", i, "halfway")`, or anything else).
-    `on_progress` callbacks still see exactly the original, un-wrapped item.
+    What `task_fn` actually gets: something that looks like a queue (``.put(item)``) and sends
+    each item to the supervisor, which attributes it to this worker's current task for
+    stall-detection -- regardless of whatever format task_fn itself chooses to put() (path_MELTS's
+    `[run_index, step_i, data]`, this module's own toy `("progress", i, "halfway")`, or anything
+    else). `on_progress` callbacks still see exactly the original, un-wrapped item.
     """
-    __slots__ = ("_q", "_pid", "_index")
+    __slots__ = ("_sender",)
 
-    def __init__(self, q, pid, index):
-        self._q = q
-        self._pid = pid
-        self._index = index
+    def __init__(self, sender):
+        self._sender = sender
 
     def put(self, item):
-        self._q.put((_PROGRESS, self._pid, self._index, item))
+        self._sender.send((_PROGRESS, item))
 
 
-def _worker_loop(task_fn, task_queue, results_queue, task_kwargs, max_tasks):
+def _worker_loop(task_fn, conn, task_kwargs, max_tasks):
     """
     Runs inside a spawned child process for the lifetime of that process.
 
-    Pulls one task index at a time from `task_queue` and calls
-    ``task_fn(q, index, **task_kwargs)``, where `q` is a `_ProgressProxy`
-    task_fn can call ``q.put(item)`` on exactly like a real
-    multiprocessing.Queue -- the same calling convention Path.path() and
-    the per-index body of Path.path_multi() already use, so an existing
-    single-run worker body is most of the way to being a valid task_fn (it
-    would lose its own ``for i in index:`` loop and its 3-index cap, since
-    looping across tasks is now this function's job, not the task_fn's).
+    Says it is ready, then runs one task at a time as the supervisor sends them, calling
+    ``task_fn(q, index, **task_kwargs)``, where `q` is a `_ProgressProxy` task_fn can call
+    ``q.put(item)`` on exactly like a real multiprocessing.Queue -- the same calling convention
+    Path.path() and the per-index body of Path.path_multi() already use.
 
-    Exit conditions, all reported to the supervisor via a `retiring=True`
-    flag on the `_DONE` message so it can clean this process up THIS
-    iteration rather than waiting for a later liveness-sweep pass to
-    notice it has died (see run_tasks's _DONE handling for why that lag
-    matters: a worker left in `workers` after it has already exited is a
-    real, observed resource leak, not a hypothetical one):
-    - cleanly, after pulling the `_SHUTDOWN` sentinel (supervisor is
-      winding down and has no more work for this worker) -- no `_DONE` is
-      sent for this case, there is no task in flight to report on.
-    - immediately, if `task_fn` raises for the task it is currently
-      running. This is deliberate: "new process = clean C library" is
-      preserved by never attempting a second task in a process that just
-      failed one. The supervisor sees the CRASHED report, retires this
-      process, and spawns a fresh replacement if there is still work left.
-    - after `max_tasks` *successful* tasks (if `max_tasks` is not None).
-      This is the important one: `task_fn` reporting success only means it
-      didn't raise -- it does NOT mean the engine state behind it is
-      trustworthy. path_MELTS, for one real example, wraps its own
-      liquidus search in a bare `except:` and returns *normally* on
-      failure (MELTS.py: `except: print('Liquidus calculation failed.');
-      return Results`), so a task_fn built on it could report OK on a
-      process whose MELTS engine just had an internal failure. Capping
-      tasks-per-worker bounds how many *subsequent* tasks can silently run
-      on that same, possibly-bad state before a fresh process is forced --
-      matching the safety margin today's Path.path_multi already relies on
-      via its own hard-coded `index[:3]` cap. Raising or disabling this
-      cap should only follow an audit of task_fn's own call chain
-      confirming every real failure actually raises instead of being
-      swallowed -- not assumed.
+    Exit conditions, all reported to the supervisor via a `retiring=True` flag on the `_DONE`
+    message, so it stops sending this process work and reaps it once its pipe closes:
+    - cleanly, on `_SHUTDOWN` or when the supervisor closes the pipe -- no `_DONE` is sent, there
+      is no task in flight to report on.
+    - immediately, if `task_fn` raises for the task it is currently running. This is deliberate:
+      "new process = clean C library" is preserved by never attempting a second task in a process
+      that just failed one. The supervisor sees the CRASHED report, retires this process, and
+      spawns a fresh replacement if there is still work left.
+    - after `max_tasks` *successful* tasks (if `max_tasks` is not None). This is the important
+      one: `task_fn` reporting success only means it didn't raise -- it does NOT mean the engine
+      state behind it is trustworthy. path_MELTS, for one real example, wraps its own liquidus
+      search in a bare `except:` and returns *normally* on failure (MELTS.py: `except:
+      print('Liquidus calculation failed.'); return Results`), so a task_fn built on it could
+      report OK on a process whose MELTS engine just had an internal failure. Capping
+      tasks-per-worker bounds how many *subsequent* tasks can silently run on that same,
+      possibly-bad state before a fresh process is forced. Raising or disabling this cap should
+      only follow an audit of task_fn's own call chain confirming every real failure actually
+      raises instead of being swallowed -- not assumed.
     """
-    completed = 0
-    pid = _CTX.current_process().pid
-    while True:
-        index = task_queue.get()
-        if index is _SHUTDOWN:
-            return
-
-        results_queue.put((_STARTED, index, pid))
-        proxy = _ProgressProxy(results_queue, pid, index)
-        try:
-            task_fn(proxy, index, **task_kwargs)
-            completed += 1
-            retiring = max_tasks is not None and completed >= max_tasks
-            results_queue.put((_DONE, index, TaskStatus.OK, None, retiring))
-            if retiring:
+    sender = _Sender(conn)
+    try:
+        sender.send((_READY,))
+        completed = 0
+        while True:
+            try:
+                message = conn.recv()
+            except (EOFError, OSError):
+                return                      # supervisor closed the pipe
+            if message[0] != _TASK:
+                return                      # _SHUTDOWN
+            index = message[1]
+            try:
+                task_fn(_ProgressProxy(sender), index, **task_kwargs)
+                completed += 1
+                retiring = max_tasks is not None and completed >= max_tasks
+                sender.send((_DONE, TaskStatus.OK, None, retiring))
+                if retiring:
+                    return
+            except Exception as exc:  # noqa: BLE001 -- intentionally broad: see
+                # module docstring. Reporting *what* failed is the point --
+                # today's `except: idx.append(i); break` in path_multi reports
+                # nothing back to the parent at all.
+                sender.send((_DONE, TaskStatus.CRASHED, _describe_exception(exc), True))
                 return
-        except Exception as exc:  # noqa: BLE001 -- intentionally broad: see
-            # module docstring. Reporting *what* failed is the point --
-            # today's `except: idx.append(i); break` in path_multi reports
-            # nothing back to the parent at all.
-            results_queue.put((_DONE, index, TaskStatus.CRASHED, _describe_exception(exc), True))
-            return
+    finally:
+        sender.close()
 
 
 def run_tasks(
@@ -182,6 +214,7 @@ def run_tasks(
     kill_grace: float = 5.0,
     max_tasks_per_worker: Optional[int] = 3,
     on_progress: Optional[Callable[[Any], None]] = None,
+    on_finalised: Optional[Callable[["TaskResult"], Iterable[Any]]] = None,
 ) -> Dict[Any, TaskResult]:
     """
     Run ``task_fn(q, index, **task_kwargs)`` once per item in `indices`,
@@ -192,10 +225,11 @@ def run_tasks(
     "spawn `cores` fresh processes per round, wait for the whole round,
     repeat" loop currently duplicated in multi_path, equilibrate_multi,
     findCO2_multi, findLiq_multi, mineral_cosaturation,
-    AdiabaticDecompressionMelting and phaseDiagram_calc. Workers are
-    started once and each pulls the next index off a shared queue as soon
-    as it is free, so one slow task no longer idles the other `cores - 1`
-    workers for the rest of a round.
+    AdiabaticDecompressionMelting and phaseDiagram_calc. Each worker gets
+    the next index as soon as it is free, so one slow task no longer idles
+    the other `cores - 1` workers for the rest of a round. Each worker has
+    its own pipe to the supervisor, so killing one (timeout, stall) can
+    never leave anything shared locked or half-written.
 
     Parameters
     ----------
@@ -241,12 +275,12 @@ def run_tasks(
         would look "stalled" for its entire runtime.
     startup_timeout : float or None, default None
         Kill and replace a worker that has been alive this many seconds
-        without ever reporting `_STARTED` -- i.e. still stuck somewhere in
+        without ever reporting that it is ready -- i.e. still stuck somewhere in
         its own process bootstrap (unpickling task_fn/args, or whatever
         that import pulls in: a real task_fn like _path_task_v2 imports
         the whole petthermotools package to be resolved at all). Without
         this, such a worker is invisible to both the timeout check (which
-        only tracks pids once `_STARTED` arrives) and the liveness sweep
+        only tracks workers once they have a task) and the liveness sweep
         (which only catches a worker that has actually died, not one that
         is alive but wedged) -- `while outstanding:` then never
         terminates, confirmed live via a repro that forces a real-engine
@@ -263,15 +297,10 @@ def run_tasks(
         contention and gets killed again) under test_timeout_handling.py's
         own 6-concurrent-scenario fixture. Set this explicitly, well above
         your environment's worst-case import time, only once you want the
-        pre-`_STARTED` hang protection badly enough to accept that
-        tradeoff. When set, safe to kill unconditionally without a
-        `_finalise_or_retry` call: a worker that has not yet reported
-        `_STARTED` has not yet reported a `_PROGRESS` or `_DONE` either,
-        and the only gap between `task_queue.get()` and sending `_STARTED`
-        is two in-process lines with no I/O -- in practice this only ever
-        fires during the import/unpickle stage, strictly before a task is
-        pulled off `task_queue`, so the task that would have gone to this
-        worker is simply still sitting there for the replacement (or any
+        start-up hang protection badly enough to accept that tradeoff.
+        Always safe to kill such a worker: tasks are only sent to workers
+        that have said they are ready, so it holds no task, and the work
+        it would have got is still pending for the replacement (or any
         other free worker) to pick up.
     max_retries : int, default 0
         How many additional attempts a CRASHED/TIMEOUT/STALLED task gets
@@ -304,6 +333,11 @@ def run_tasks(
         sent. Lets a caller keep today's "partial results survive a
         timeout" behaviour instead of only getting the final per-task
         outcome.
+    on_finalised : callable, optional
+        Called with each task's final TaskResult (after any retries); may return new indices,
+        which are queued straight away (with the same settings) -- follow-up work that depends
+        on how a task ended, without waiting for the other tasks to finish. Their results are
+        in the returned dict too. New indices must not repeat earlier ones.
 
     Returns
     -------
@@ -319,33 +353,31 @@ def run_tasks(
     indices = list(indices)
     if not indices:
         return {}
-    cores = max(1, min(cores, len(indices)))
+    cores = max(1, cores)               # _top_up never starts more workers than there is work for
 
-    task_queue = _CTX.Queue()
-    results_queue = _CTX.Queue()
-
+    # One duplex pipe per worker, and nothing shared between workers. With a shared
+    # multiprocessing.Queue, a worker killed while writing a message (timeout, stall) took the
+    # queue's write lock with it and left half a message in the shared pipe: the supervisor then
+    # waited forever in read() for the rest, and every other worker forever for the lock (seen
+    # 2026-12-12, phaseDiagram_calc_v2 on a machine slowed by heavy swapping). Now a killed
+    # worker can only break its own pipe, which the supervisor sees as end-of-file.
     attempts: Dict[Any, int] = {i: 1 for i in indices}  # 1 = the initial attempt
     outstanding = set(indices)          # indices without a finalised TaskResult yet
+    pending = deque(indices)            # indices waiting for a free worker
     results: Dict[Any, TaskResult] = {}
     tracked_by_pid: Dict[int, _Tracked] = {}
-    workers: List[Any] = []
-    # pid -> Process.start() time, for any worker that hasn't yet sent its
-    # own _STARTED (see `startup_timeout` above). Entries are removed once
-    # a worker either reports _STARTED (promoted into tracked_by_pid) or is
-    # found dead/killed -- so this only ever holds truly still-booting
-    # workers.
-    pending_since: Dict[int, float] = {}
+    workers: Dict[int, _Worker] = {}
 
     def _spawn_worker():
+        parent_conn, child_conn = _CTX.Pipe(duplex=True)
         p = _CTX.Process(
             target=_worker_loop,
-            args=(task_fn, task_queue, results_queue, task_kwargs, max_tasks_per_worker),
+            args=(task_fn, child_conn, task_kwargs, max_tasks_per_worker),
             daemon=True,
         )
         p.start()
-        workers.append(p)
-        pending_since[p.pid] = time.time()
-        return p
+        child_conn.close()   # the worker holds the only other end: its death reads as EOF here
+        workers[p.pid] = _Worker(p, parent_conn, time.time())
 
     def _terminate(process):
         process.terminate()
@@ -354,229 +386,153 @@ def run_tasks(
             process.kill()
             process.join(kill_grace)
 
-    def _retire(pid):
-        """Stop tracking `pid`'s task, drop its process from `workers`, and
-        make sure it's actually dead AND reaped. Does NOT decide whether to
-        spawn a replacement -- callers do that, since one is only needed
-        while there's still outstanding work."""
-        t = tracked_by_pid.pop(pid, None)
-        if t is None:
-            return
-        if t.process in workers:
-            workers.remove(t.process)
-        # t.process can be None: see the _STARTED handler below for when
-        # and why (a worker that dies extremely fast -- before its own
-        # _STARTED message is processed -- can have _Tracked created with
-        # no process reference). Nothing to join in that case.
-        if t.process is None:
-            return
-        if t.process.is_alive():
-            _terminate(t.process)  # includes its own bounded join()
-        else:
-            # Still needs reaping even though it already exited on its
-            # own -- the common case (a _DONE with retiring=True is sent
-            # right as or after the worker exits). Skipping this (as a
-            # previous version of this function did, checking `is_alive()`
-            # only) left every naturally-exiting worker as a POSIX zombie /
-            # unclosed Windows handle: exactly "Mechanism 1" from the
-            # cleanup plan's stray-processes investigation, just relocated
-            # here from Path.py's old (now-superseded) batch drain loop.
-            t.process.join()
-
     def _finalise_or_retry(index, status: TaskStatus, error: Optional[str]):
         if index not in outstanding:
             return  # already finalised; ignore a stale/racing report
         if status is not TaskStatus.OK and attempts[index] < 1 + max_retries:
             attempts[index] += 1
-            task_queue.put(index)  # goes back in for any idle worker to pick up
+            pending.append(index)  # goes back in for any free worker to pick up
             return
         if status is not TaskStatus.OK:
             status = TaskStatus.GAVE_UP
         results[index] = TaskResult(index, status, error, attempts=attempts[index])
         outstanding.discard(index)
+        if on_finalised is not None:
+            for new in on_finalised(results[index]) or ():
+                if new in attempts:
+                    raise ValueError(f"on_finalised returned an index that was already used: {new!r}")
+                attempts[new] = 1
+                outstanding.add(new)
+                pending.append(new)
 
-    for _ in range(cores):
-        _spawn_worker()
-    for index in indices:
-        task_queue.put(index)
+    def _remove(pid, status=None, error=None):
+        """Drop worker `pid`: make sure its process is dead and reaped, close its pipe, and
+        finalise the task it was running (if any) with `status`. Does not spawn a replacement:
+        _top_up() does that while there is work left."""
+        w = workers.pop(pid, None)
+        if w is None:
+            return
+        if w.process.is_alive():
+            _terminate(w.process)        # includes its own bounded join()
+        else:
+            w.process.join()             # reap: it has exited (no zombie / open handle)
+        w.conn.close()
+        t = tracked_by_pid.pop(pid, None)
+        if t is not None:
+            _finalise_or_retry(t.index, status or TaskStatus.CRASHED,
+                               error or f"worker process died unexpectedly (exit code {w.process.exitcode})")
+
+    def _dispatch(pid):
+        """Send the next pending index to idle worker `pid`."""
+        w = workers[pid]
+        index = pending.popleft()
+        try:
+            w.conn.send((_TASK, index))
+        except OSError:                  # it died between saying ready and now
+            pending.appendleft(index)
+            _remove(pid)
+            return
+        w.state = "busy"
+        now = time.time()
+        tracked_by_pid[pid] = _Tracked(index, w.process, now, now)
+
+    def _handle(pid, message):
+        w = workers[pid]
+        tag = message[0]
+        if tag == _READY:
+            w.state = "idle"
+        elif tag == _PROGRESS:
+            if pid in tracked_by_pid:
+                tracked_by_pid[pid].last_activity = time.time()
+            if on_progress is not None:
+                on_progress(message[1])
+        elif tag == _DONE:
+            _, status, error, retiring = message
+            t = tracked_by_pid.pop(pid, None)
+            if retiring:
+                # It exits on its own now; reaped when its pipe reports EOF (or, if it has not
+                # exited after kill_grace, terminated by the retiring sweep below).
+                w.state = "retiring"
+                w.since = time.time()
+            else:
+                w.state = "idle"
+            if t is not None:
+                _finalise_or_retry(t.index, status, error)
+
+    def _top_up():
+        """Keep enough workers alive for the work left (never more than `cores`)."""
+        live = sum(1 for w in workers.values() if w.state != "retiring")
+        wanted = min(cores, len(pending) + len(tracked_by_pid))
+        for _ in range(wanted - live):
+            _spawn_worker()
 
     try:
         while outstanding:
-            # 1. Liveness sweep: replace any worker that has died, whether
-            #    or not it had a task in flight. A worker can die before it
-            #    ever reports _STARTED for anything -- e.g. it fails during
-            #    its own process bootstrap (an unpicklable task_fn/argument,
-            #    a missing import, an OS-level spawn failure) -- and
-            #    without this sweep the supervisor has no way to notice:
-            #    there is no timeout to expire for a task that was never
-            #    recorded as started, so outstanding work would simply wait
-            #    forever for a worker that no longer exists. (First found
-            #    by this module's own __main__ smoke test: a task_fn
-            #    defined inside `if __name__ == "__main__":` isn't a
-            #    picklable module attribute under spawn, so every initial
-            #    worker died at this exact bootstrap step.)
-            for w in list(workers):
-                if not w.is_alive():
-                    pid = w.pid
-                    workers.remove(w)
-                    pending_since.pop(pid, None)
-                    t = tracked_by_pid.pop(pid, None)
-                    if t is not None:
-                        _finalise_or_retry(t.index, TaskStatus.CRASHED,
-                                            "worker process died unexpectedly")
-                    if outstanding:
-                        _spawn_worker()
-
-            # 1b. Startup-timeout sweep (opt-in, see `startup_timeout` in
-            #     this function's docstring): a worker that is ALIVE but has
-            #     never sent _STARTED is invisible to both sweep 1 above
-            #     (which only catches a dead process) and the timeout check
-            #     below (which only tracks pids already in tracked_by_pid).
-            #     Kill and replace it unconditionally once past
-            #     `startup_timeout` -- always safe to do so: the only way to
-            #     be alive this long with no _STARTED is still stuck in
-            #     process bootstrap, strictly before its task (if any) was
-            #     ever pulled off `task_queue`, so nothing needs re-queuing.
-            if startup_timeout is not None:
-                now = time.time()
-                for pid, since in list(pending_since.items()):
-                    if now - since > startup_timeout:
-                        w = next((w for w in workers if w.pid == pid), None)
-                        pending_since.pop(pid, None)
-                        if w is not None:
-                            workers.remove(w)
-                            _terminate(w)
-                        if outstanding:
-                            _spawn_worker()
-
-            # 2. Per-task timeout/stall check, every poll regardless of
-            #    which worker reports next -- a single shared results_queue
-            #    (as opposed to one queue per worker) is what makes
-            #    draining every worker's progress "at once" rather than one
-            #    worker at a time, today's actual bottleneck, essentially
-            #    free. `stall_timeout` (measured since the LAST activity)
-            #    is what actually catches a hung calcEquilibriumState()
-            #    call quickly; `timeout` (measured since the task started)
-            #    is just the backstop for "slow but still moving".
             now = time.time()
+
+            # 1. Per-task timeout/stall check. `stall_timeout` (measured since the LAST activity)
+            #    is what actually catches a hung calcEquilibriumState() call quickly; `timeout`
+            #    (measured since the task started) is just the backstop for "slow but still moving".
             for pid, t in list(tracked_by_pid.items()):
                 if stall_timeout is not None and now - t.last_activity > stall_timeout:
-                    index = t.index
-                    _retire(pid)
-                    if outstanding:
-                        _spawn_worker()
-                    _finalise_or_retry(index, TaskStatus.STALLED,
-                                        f"no activity for over {stall_timeout}s")
+                    _remove(pid, TaskStatus.STALLED, f"no activity for over {stall_timeout}s")
                 elif now - t.started > timeout:
-                    index = t.index
-                    _retire(pid)
-                    if outstanding:
-                        _spawn_worker()
-                    _finalise_or_retry(index, TaskStatus.TIMEOUT, "timed out")
+                    _remove(pid, TaskStatus.TIMEOUT, "timed out")
 
-            # 3. Drain EVERYTHING currently sitting in the queue, not just one
-            #    message, before looping back to the liveness sweep above.
-            #    This closes (shrinks to effectively zero, not just "one
-            #    message at a time") a real race: a worker that finishes and
-            #    exits sends its success (_PROGRESS then _DONE) and then
-            #    terminates -- if only one message were drained per
-            #    iteration, a BURST of near-simultaneous completions (e.g.
-            #    several identical-speed workers finishing together) could
-            #    leave most of their messages undrained while the NEXT
-            #    iteration's liveness sweep already sees those workers as
-            #    "not alive" and wrongly reports them CRASHED, discarding a
-            #    result that actually succeeded (confirmed live via direct
-            #    instrumentation: "LIVENESS SWEEP: pid=... not alive,
-            #    finalising index=... as CRASHED" firing immediately after a
-            #    real, successful completion). Draining the whole backlog
-            #    every iteration means the liveness sweep essentially never
-            #    gets to run against a worker whose own messages are still
-            #    queued. The first `get` still blocks briefly (so this loop
-            #    doesn't busy-spin when there is genuinely nothing to do);
-            #    every subsequent one in the same iteration is non-blocking.
-            got_any = False
-            while True:
-                try:
-                    item = results_queue.get(timeout=0 if got_any else 0.1)
-                except Empty:
-                    break
-                got_any = True
+            # 2. Workers that have not said they are ready within `startup_timeout` (still stuck
+            #    in process bootstrap) are replaced; they hold no task, so nothing is lost.
+            #    Retiring workers still alive after kill_grace are terminated.
+            for pid, w in list(workers.items()):
+                if w.state == "booting" and startup_timeout is not None and now - w.since > startup_timeout:
+                    _remove(pid)
+                elif w.state == "retiring" and now - w.since > kill_grace:
+                    _remove(pid)
 
-                tag = item[0]
-                if tag == _STARTED:
-                    _, index, pid = item
-                    proc = next((w for w in workers if w.pid == pid), None)
-                    if proc is None:
-                        # The worker that sent this has ALREADY died and been
-                        # removed from `workers` by an earlier liveness-sweep
-                        # pass this same loop -- its own _STARTED message can
-                        # arrive late if it crashes extremely fast (e.g. right
-                        # after _worker_loop's first task_queue.get()).
-                        # Finalise this task now instead of recording a
-                        # _Tracked with no process reference (which used to
-                        # crash _retire() with AttributeError: 'NoneType'
-                        # object has no attribute 'is_alive' the first time
-                        # this task was next looked at -- confirmed live, not
-                        # hypothetical) and instead of silently sitting until
-                        # `timeout` lapses for a process that's already long
-                        # gone.
-                        _finalise_or_retry(index, TaskStatus.CRASHED,
-                                            "worker died before its own start could be registered")
-                    else:
-                        pending_since.pop(pid, None)
-                        now = time.time()
-                        tracked_by_pid[pid] = _Tracked(index, proc, now, now)
-                elif tag == _PROGRESS:
-                    _, pid, index, inner_item = item
-                    if pid in tracked_by_pid:
-                        tracked_by_pid[pid].last_activity = time.time()
-                    if on_progress is not None:
-                        on_progress(inner_item)
-                elif tag == _DONE:
-                    _, index, status, error, retiring = item
-                    pid = next((p for p, t in tracked_by_pid.items() if t.index == index), None)
-                    if retiring:
-                        # The worker has already exited on its own -- either
-                        # it CRASHED, or it hit max_tasks_per_worker after
-                        # this success. Clean it up THIS iteration rather
-                        # than waiting for the next liveness-sweep pass: if
-                        # this was also the last outstanding task, `while
-                        # outstanding:` can exit before that sweep gets
-                        # another turn, which is exactly how a worker got
-                        # left in `workers` forever -- confirmed via `ps aux`
-                        # after a real run (see MAINTENANCE_NOTES.md), not a
-                        # hypothetical. Leaving a dead Process object in
-                        # `workers` is also a latent PID-reuse hazard: a
-                        # later _STARTED lookup (`next(w for w in workers if
-                        # w.pid == pid)`) could match that stale,
-                        # already-dead entry instead of the new process the
-                        # OS just gave the same pid to.
-                        if pid is not None:
-                            _retire(pid)
-                            if outstanding:
-                                _spawn_worker()
-                    else:
-                        # Still alive and will pull its next task on its own
-                        # -- only stop tracking this *task*, don't touch the
-                        # worker.
-                        tracked_by_pid.pop(pid, None)
-                    _finalise_or_retry(index, status, error)
+            # 3. Hand pending work to idle workers; start workers if there are too few.
+            for pid, w in list(workers.items()):
+                if pending and w.state == "idle":
+                    _dispatch(pid)
+            _top_up()
+
+            # 4. Read every message that has arrived, from every worker. A worker that has died
+            #    (crashed, killed, or exited after retiring) reads as EOF once its last message
+            #    has been read, so its messages are never lost and its task is finalised exactly
+            #    once.
+            conns = {w.conn: pid for pid, w in workers.items()}
+            for conn in mp_connection.wait(list(conns), timeout=0.1):
+                pid = conns[conn]
+                while pid in workers:
+                    try:
+                        message = conn.recv()
+                    except (EOFError, OSError):
+                        _remove(pid)
+                        break
+                    _handle(pid, message)
+                    if not conn.poll(0):
+                        break
+
+            # 5. Belt and braces: a process that is gone but whose pipe did not report EOF.
+            for pid, w in list(workers.items()):
+                if not w.process.is_alive() and not w.conn.poll(0):
+                    _remove(pid)
 
         return results
     finally:
-        # Guaranteed cleanup: whatever happens above -- including the
-        # caller hitting Ctrl-C, or an exception raised out of this loop --
-        # every worker this call started gets a shutdown signal and is
-        # terminated/joined. Nothing is left running with its timeout no
-        # longer enforced, which is what happens today if the parent dies
-        # mid-round.
-        for _ in workers:
-            task_queue.put(_SHUTDOWN)
-        for w in list(workers):
-            if w.is_alive():
-                _terminate(w)
-            else:
-                w.join()
+        # Guaranteed cleanup: whatever happens above -- including the caller hitting Ctrl-C, or an
+        # exception raised out of this loop -- every worker this call started is told to shut
+        # down and is then terminated/joined. Nothing is left running with its timeout no longer
+        # enforced.
+        for w in workers.values():
+            try:
+                w.conn.send((_SHUTDOWN,))
+            except OSError:
+                pass
+        for w in list(workers.values()):
+            w.process.join(min(kill_grace, 1.0))
+            if w.process.is_alive():
+                _terminate(w.process)
+            w.conn.close()
+        workers.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -657,9 +613,9 @@ def _flaky_task(q, i, *, fail_frac=0.3, hang_frac=0.2):
     timeout used below. Combined with a short `timeout` and fast
     `kill_grace`, this maximises worker spawn/kill/respawn churn -- the
     condition that produced AttributeError: 'NoneType' object has no
-    attribute 'is_alive' live (a worker dying fast enough that the
-    liveness sweep removes it from `workers` before its own _STARTED
-    message is processed; see run_tasks's _STARTED handling).
+    attribute 'is_alive' live in an earlier version of run_tasks (a worker
+    dying fast enough that its own start message was processed after it
+    had already been removed).
     """
     import random
     import time
