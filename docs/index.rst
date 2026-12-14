@@ -70,6 +70,7 @@ Welcome to PetThermoTools's documentation!
 
    Examples/PhaseDiagrams/PhaseDiagram_example
    Examples/PhaseDiagrams/PhaseDiagram_example_MaunaLoa
+   Examples/PhaseDiagrams/PhaseDiagram_nGibbs_example
 
 
 .. toctree::
