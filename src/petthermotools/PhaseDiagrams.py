@@ -36,13 +36,19 @@ def make_grid_variables_from_phase_diagram(Results = None, x_col = "T_C", y_col 
     Returns
     -------
     X, Y : np.ndarray
-        Meshgrid arrays
+        Meshgrid arrays, shape (number of y values, number of x values).
     Z_dict : dict
-        Dictionary of gridded variables for ALL other columns
+        Dictionary of gridded variables for ALL other columns, each the same shape as X, with
+        Z_dict[col][j, i] the value at (x_vals[i], y_vals[j]).
+
+    Each row is placed by its own x and y values, so the rows can be in any order (nGibbs
+    returns them ordered by pressure, MELTS by temperature) and the grid need not be square.
+    Grid points with no result (failed points, or the extra points phaseDiagram_refine adds)
+    are NaN (None for text columns). If two rows share an (x, y) point, the later one is used.
     """
     if Results is None:
         print('Please provide results from the ptt.phaseDiagram_calc function.')
-        
+
     df = Results.copy()
     # Unique grid axes
     x_vals = np.unique(df[x_col])
@@ -51,16 +57,22 @@ def make_grid_variables_from_phase_diagram(Results = None, x_col = "T_C", y_col 
     X, Y = np.meshgrid(x_vals, y_vals)
     shape = X.shape
 
+    # Row and column of each result in the grid
+    i_x = np.searchsorted(x_vals, df[x_col].values)
+    j_y = np.searchsorted(y_vals, df[y_col].values)
+
     # All columns except the grid axes
     z_cols = [c for c in df.columns if c not in (x_col, y_col)]
 
     Z_dict = {}
     for col in z_cols:
-        try:
-            Z_dict[col] = df[col].values.reshape(shape).T
-        except ValueError:
-            # Skip columns that cannot be reshaped (e.g. strings, metadata)
-            continue
+        values = df[col].values
+        if pd.api.types.is_numeric_dtype(values) and not pd.api.types.is_bool_dtype(values):
+            Z = np.full(shape, np.nan)
+        else:
+            Z = np.full(shape, None, dtype=object)
+        Z[j_y, i_x] = values
+        Z_dict[col] = Z
 
     return X, Y, Z_dict
 
@@ -201,11 +213,13 @@ def phaseDiagram_calc_v1(cores = None, Model = None, bulk = None, T_C = None, P_
             P_max_bar = P_vec.max()
             T_num = len(T_vec) if len(T_vec) > 100 else 100
             P_num = len(P_vec) if len(P_vec) > 100 else 100
+            requested = (len(T_vec), len(P_vec))
 
         except:
-            if T_min_C is None: # Set reasonable defaults if no T or P vals are provided. 
+            requested = (T_num, P_num)
+            if T_min_C is None: # Set reasonable defaults if no T or P vals are provided.
                 T_min_C = 1000 if 'pMELTS' in Model else 800
-            if T_max_C is None:                
+            if T_max_C is None:
                 T_max_C = 1800 if 'pMELTS' in Model else 1500
             if T_num is None or T_num < 100:
                 T_num = 100
@@ -215,6 +229,12 @@ def phaseDiagram_calc_v1(cores = None, Model = None, bulk = None, T_C = None, P_
                 P_max_bar = 30000 if 'pMELTS' in Model else 10000
             if P_num is None or P_num < 100:
                 P_num = 100
+
+        if any(n is not None and int(n) < 100 for n in requested):
+            req_T, req_P = ("default" if n is None else int(n) for n in requested)
+            print(f"phaseDiagram_calc: nGibbs models use a grid of at least 100 x 100 points; "
+                  f"the {req_T} T x {req_P} P grid requested has been increased to {int(T_num)} x {int(P_num)}, "
+                  f"evenly spaced from {T_min_C:g} to {T_max_C:g} C and {P_min_bar:g} to {P_max_bar:g} bar.")
 
         # Express a grid as a PT path to keep output table as singular unit 
         Path_Table = grid_sample([[P_min_bar, P_max_bar, P_num], [T_min_C, T_max_C, T_num]])
@@ -932,7 +952,7 @@ def phaseDiagram_calc(cores=None, Model=None, bulk=None, T_C=None, P_bar=None,
         n_chains = int(np.ceil(n_isobars / max(1, int(isobars_per_chain))))
     segments = _isobar_segments(T_flat, P_flat, fO2_offsets, n_chains=n_chains)
     print(f"phaseDiagram_calc:{n} grid points on {n_isobars} isobar(s) in {len(segments)} chain(s); "
-          f"each isobar is walked from high to low T, each chain on one engine.")
+          f"each chain runs on one engine, alternating down and up in T from one isobar to the next.")
 
     collected = {}
     pbar = tqdm(total=n, desc="phaseDiagram_calc")

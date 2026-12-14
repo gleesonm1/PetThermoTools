@@ -10,6 +10,9 @@ The previous functions are available for one release as phaseDiagram_calc_v1 and
 Fixed phaseDiagram_calc_v1 (and so phaseDiagram_calc with MAGEMin models) failing when the grid is given as T_min_C/T_max_C/T_num or P_min_bar/P_max_bar/P_num.
 A worker process that is stopped part-way through sending a result (after a timeout) can no longer leave the whole calculation waiting forever; worker processes also start faster.
 Fixed batch calculations (equilibrate_multi, findLiq_multi, saturation_pressure, multi_path, phaseDiagram_calc, ...) occasionally stopping with "BrokenPipeError: [WinError 109] The pipe has been ended" on Windows, when a worker process finished at the same moment the calculation was checking on it.
+Fixed phase densities ('rho_kg/m^3') from the nGibbs models with properties (e.g. "nMELTSv1.0.2", prop_engine='alphaMELTS'), which were 100x too low: alphaMELTS' calcPhaseProperties returns density as 10 x g/cm^3, and it was stored unconverted. Densities are now calculated from each phase's mass and volume. supCalc now also returns 'rho_kg/m^3' (the existing 'rho' is unchanged, in alphaMELTS' 10 x g/cm^3). Known issue: with alphaMELTS 2.3.1, nGibbs liquid properties from the alphaMELTS route are NaN and the bulk 'Conditions' totals leave the liquid out (to be fixed with alphaMELTS 2.3.2); prop_engine='internal' does not have this problem.
+Fixed make_grid_variables_from_phase_diagram putting values in the wrong grid cells, without an error, unless the results were sorted by temperature then pressure and the grid was square (nGibbs phase diagrams are sorted by pressure). Each result is now placed by its own T and P, in any order; missing grid points are NaN.
+phaseDiagram_calc with an nGibbs model now prints a message when the requested grid has fewer than 100 temperatures or pressures and is increased to the nGibbs minimum of 100 x 100.
 
 Version 1.3.10 (Dec 2026)
 ====================================
