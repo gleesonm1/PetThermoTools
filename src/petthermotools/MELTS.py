@@ -515,6 +515,20 @@ def findLiq_MELTS(P_bar = None, Model = None, T_C_init = None, comp = None, melt
             return Results
 
         
+def _density_kg_m3(mass_g, v_cm3):
+    """Density in kg/m^3 from the mass (g) and volume (cm^3) that calcPhaseProperties returns for a phase.
+
+    calcPhaseProperties' own `rho` is 10 x g/cm^3 (33.43 for an olivine whose equilibrium density is
+    3.343 g/cm^3 = 3342.5 kg/m^3; checked 2026-12-13 against equilibrate_multi, and against nGibbs' internal
+    EOS), unlike the g/cm^3 rho of the equilibrium calculation, so density is taken from mass and volume:
+    the same formula used for the bulk density everywhere in PetThermoTools."""
+    mass_g = np.asarray(mass_g, dtype=float)
+    v_cm3 = np.asarray(v_cm3, dtype=float)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        rho = np.where(v_cm3 > 0, 1000.0 * mass_g / v_cm3, np.nan)
+    return rho.item() if rho.ndim == 0 else rho
+
+
 def supCalc_MELTS(Model = "MELTSv1.0.2", comp = None, phase = None, T_C = None, P_bar = None,
              fO2_buffer = None, fO2_offset = None, 
              melts = None):
@@ -641,10 +655,14 @@ def supCalc_MELTS(Model = "MELTSv1.0.2", comp = None, phase = None, T_C = None, 
                     thermodynamics[l,idx] = melts.engine.getProperty(i, phase, j)
                     idx = idx + 1
 
-        Output = {'Properties': pd.DataFrame(columns = properties, data = results), 
+        Output = {'Properties': pd.DataFrame(columns = properties, data = results),
                 'Composition': pd.DataFrame(columns = oxides, data = conc),
                 'Thermodynamics': pd.DataFrame(columns = thermo_properties, data = thermodynamics)}
-    
+
+    # 'rho' is calcPhaseProperties' raw value, 10 x g/cm^3 (kept unchanged for existing code); this is the
+    # density in kg/m^3, as reported by every other PetThermoTools function
+    Output['Properties']['rho_kg/m^3'] = _density_kg_m3(Output['Properties']['mass'], Output['Properties']['v'])
+
     return Output
 
 def phaseSat_MELTS(Model = None, comp = None, phases = None, T_initial_C = None, T_step_C = None, dt_C = None, P_bar = None, H2O_Liq = None, fO2_buffer = None, fO2_offset = None):
@@ -2120,10 +2138,22 @@ def calc_phase_props_MELTS(Results, Model="MELTSv1.0.2", fO2_buffer=None, fO2_of
           NaN where the phase has zero mass. Extensive properties (V, G, H, S,
           Cp, etc.) are scaled to actual phase mass (nGibbs_mass / 100 * supCalc
           value) so that Conditions bulk sums are straightforward. Intensive
-          properties (rho, molwt, dPdT) are stored unscaled.
+          properties (rho, molwt, dPdT) are stored unscaled; rho_kg/m^3 is
+          1000 * mass / V (see _density_kg_m3).
         - Updated 'Conditions' DataFrame with columns:
             T_C, P_bar, mass_g, H_J, S_J/K, V_cm^3, rho_kg/m^3, log10(fO2),
             dVdP_cm^3/bar (NaN: dvdp is not available per-phase from supCalc_MELTS)
+
+    Known limitations (the calculation still runs and returns results):
+    - With alphaMELTS 2.3.1 every liquid property is NaN: its calcPhaseProperties fails for the
+      liquid (the Python wrapper passes the name 'liquid' to the C library as a str, not bytes, then
+      divides by a zero total; the error is caught here). To be fixed in alphaMELTS 2.3.2.
+    - The bulk 'Conditions' sums only include phases that have properties, so while the liquid has
+      none, mass_g, H_J, S_J/K, V_cm^3 and rho_kg/m^3 leave the liquid out (e.g. 35 g of solids
+      rather than 100 g of system at 1150 C).
+    - Cp_J/(kg.K^2) here is calcPhaseProperties' cp scaled to the phase mass, whereas the equilibrium
+      route (GenFuncs, stitching of MELTS results) divides cp by mass/1000; the two have not been
+      checked against each other and may differ in units.
     """
     if melts is None:
         from meltsdynamic import MELTSdynamic
@@ -2231,8 +2261,13 @@ def calc_phase_props_MELTS(Results, Model="MELTSv1.0.2", fO2_buffer=None, fO2_of
                 if melts.engine.status.failed:
                     continue
                 prop_df.loc[row_idx, 'mass_g'] = phase_mass[ii]
+                # density from mass and volume: calcPhaseProperties' own rho is 10 x g/cm^3 (_density_kg_m3)
+                raw_mass = (melts.engine.__dict__.get('mass') or {}).get(phase)
+                raw_v = (melts.engine.__dict__.get('v') or {}).get(phase)
+                if raw_mass is not None and raw_v is not None:
+                    prop_df.loc[row_idx, 'rho_kg/m^3'] = _density_kg_m3(raw_mass, raw_v)
                 for melts_field, user_col in zip(melts_prop_names, prop_col_names):
-                    if user_col == 'mass_g':
+                    if user_col in ('mass_g', 'rho_kg/m^3'):
                         continue
                     d = melts.engine.__dict__.get(melts_field)
                     val = d.get(phase) if isinstance(d, dict) else None
@@ -2337,6 +2372,8 @@ def calc_phase_props_MELTS_parallel(
         with the following differences:
           - 'dVdP_cm^3/bar' is now populated (was NaN in serial version).
           - 'dPdT_bar/K' is derived as -dVdT / dVdP (= 0 when dVdP == 0).
+        The known limitations listed in calc_phase_props_MELTS (liquid properties NaN with
+        alphaMELTS 2.3.1, bulk sums then leaving the liquid out, Cp units unchecked) apply here too.
     """
     if fO2_buffer is not None:
         raise ValueError(
@@ -2496,6 +2533,9 @@ def calc_phase_props_MELTS_parallel(
                     elif col_name == 'dPdT_bar/K':
                         # Intensive derived property: -dVdT/dVdP  (stored unscaled)
                         prop_df.loc[active_idx, col_name] = dpdt_derived
+                    elif col_name == 'rho_kg/m^3':
+                        # from raw mass and volume: calcPhaseProperties' own rho is 10 x g/cm^3
+                        prop_df.loc[active_idx, col_name] = _density_kg_m3(raw[:, 13], raw[:, 3])
                     elif col_name in _PROP_FIELD_IDX:
                         vals = raw[:, _PROP_FIELD_IDX[col_name]]
                         if col_name in _INTENSIVE:

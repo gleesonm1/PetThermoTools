@@ -877,6 +877,10 @@ def add_phase_props(
     This is the ``prop_engine='alphaMELTS'`` route (the default). With ``prop_engine='internal'`` nGibbs runs
     instead compute the same tables with nGibbs' vectorised MELTS EOS inside the forward pass.
 
+    Known limitations of this route (see calc_phase_props_MELTS): with alphaMELTS 2.3.1 the liquid
+    properties are NaN (fixed in alphaMELTS 2.3.2), so the bulk 'Conditions' sums leave the liquid out;
+    ``prop_engine='internal'`` does not have this problem.
+
     Wraps ``calc_phase_props_MELTS`` (serial) or ``calc_phase_props_MELTS_parallel``
     and returns the same ``Results`` dict with ``'<phase>_prop'`` DataFrames and an
     updated ``'Conditions'`` DataFrame added in-place.

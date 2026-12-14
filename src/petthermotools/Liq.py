@@ -68,7 +68,8 @@ def supCalc(Model = "MELTSv1.0.2", bulk = None, phase = None, T_C = None, P_bar 
     Returns:
     ----------
     Results : dict
-        The raw results dictionary from the underlying MELTS simulation.
+        The raw results dictionary from the underlying MELTS simulation. In 'Properties', 'rho' is
+        alphaMELTS' raw value, which is 10 x g/cm^3; 'rho_kg/m^3' is the density in kg/m^3 (1000 * mass / v).
     '''
 
     comp = bulk.copy()
