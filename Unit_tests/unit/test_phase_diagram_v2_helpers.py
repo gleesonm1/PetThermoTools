@@ -1,7 +1,8 @@
 """
 Tier A tests for the helpers behind phaseDiagram_calc_v2's isobar chains (no alphaMELTS needed).
 
-phaseDiagram_calc_v2 walks each isobar from high to low T on one engine; these tests pin how the
+phaseDiagram_calc_v2 walks chains of isobars on one engine, alternately from high to low and low to
+high T; these tests pin how the
 grid is split into chains, which rows count as failed, which points the optional recheck
 re-solves, and how replacement rows are merged back.
 """
