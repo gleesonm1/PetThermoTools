@@ -70,15 +70,31 @@ def _ensure_ngibbs_loaded():
         )
     from ngibbs.config.constants import ALLOWED_MELTS_OXIDES as _allowed, REQUIRED_MELTS_OXIDES as _required
     from ngibbs.utils.math_utils import grid_sample_explicit as _gse, grid_sample as _gs # Helpers. Grid Sample used elsewhere.
-    from ngibbs import make_ngibbs
+    from ngibbs import make_ngibbs  # noqa: F401 -- fails here, not mid-calculation, on a pre-1.0 nGibbs
     ALLOWED_MELTS_OXIDES = _allowed
     REQUIRED_MELTS_OXIDES = _required
     grid_sample_explicit = _gse
     _grid_sample_real = _gs
-    # make_ngibbs picks the newest compatible version and downloads it from Hugging Face on first use.
-    _nGibbs_models['nMELTSv1.0.2'] = make_ngibbs('MELTS102', device='cpu')
-    _nGibbs_models['nMELTSv1.2.0'] = make_ngibbs('MELTS120', device='cpu')
     _NGIBBS_LOADED = True
+
+
+# PTT model name -> nGibbs registry name
+_NGIBBS_REGISTRY_NAMES = {'nMELTSv1.0.2': 'MELTS102', 'nMELTSv1.2.0': 'MELTS120'}
+
+
+def _get_model(modelname):
+    """The nGibbs emulator for `modelname`, created on first use.
+
+    make_ngibbs downloads a model from Hugging Face the first time it is created (MELTS102 ~143 MB,
+    MELTS120 ~78 MB) and holds its networks in memory, so each model is only created when a calculation
+    asks for it: using one model never downloads or loads the other."""
+    _ensure_ngibbs_loaded()
+    model = _nGibbs_models[modelname]
+    if model is None:
+        from ngibbs import make_ngibbs
+        # make_ngibbs picks the newest compatible version and downloads it from Hugging Face on first use.
+        model = _nGibbs_models[modelname] = make_ngibbs(_NGIBBS_REGISTRY_NAMES[modelname], device='cpu')
+    return model
 
 
 def grid_sample(*args, **kwargs):
@@ -146,7 +162,7 @@ def handle_kwargs(modelname="nMELTSv1.0.2", CO2_OK=False, verbose=False, **kwarg
                 if verbose:
                     print(f"Phase suppression not supported by nGibbs, although new models may be trained for your use case. Email: benjthyer@gmail.com")
                     print(f"Phases in the {modelname} isothermal Cr-bearing model:")
-                    print(_nGibbs_models[modelname].cr.isothermal_emulator.ml_indexer.all_phases)
+                    print(_get_model(modelname).cr.isothermal_emulator.ml_indexer.all_phases)
                  #This can be specified further when not all emulators share the same phase. But they probably should...
             else:
                 col = find_oxide_cols(key)
@@ -747,7 +763,7 @@ def run_nGibbs(P, T, comp, overrides={}, Model="nMELTSv1.2.0NoProp", is_path=Fal
         input_array = np.delete(input_array, delIDX, axis=1)
         headers = [h for i, h in enumerate(headers) if i not in delIDX]
 
-    nGibbs_output = _nGibbs_models[modelname].ForwardMB( # Support ForwardNN for phase diagrams? May be cleaner. Speed is no issue. 
+    nGibbs_output = _get_model(modelname).ForwardMB( # Support ForwardNN for phase diagrams? May be cleaner. Speed is no issue. 
             input_array, headers=headers, outputs=["ptt_props"] if internal_props else ["ptt_out"]
         )["ptt_out"]
 
@@ -784,7 +800,7 @@ def run_nGibbs(P, T, comp, overrides={}, Model="nMELTSv1.2.0NoProp", is_path=Fal
             else:
                 # fO2 / composition grids: divide → trim each sub-table by P → re-merge.
                 # This keeps add_phase_props to a single call on the already-trimmed data.
-                divided = _nGibbs_models[modelname].divide_ptt_tables(nGibbs_output, tableNo)
+                divided = _get_model(modelname).divide_ptt_tables(nGibbs_output, tableNo)
                 trimmed_list = []
                 for i in range(n_groups):
                     sub = divided[f'Run {i}']
@@ -801,7 +817,7 @@ def run_nGibbs(P, T, comp, overrides={}, Model="nMELTSv1.2.0NoProp", is_path=Fal
 
         
         divide_name = grouping_column.split('(')[0]
-        divided_tables = _nGibbs_models[modelname].divide_ptt_tables(nGibbs_output, tableNo)
+        divided_tables = _get_model(modelname).divide_ptt_tables(nGibbs_output, tableNo)
         if divide_name == 'Pressure':
             return {
                 f"P = {uniq:.1f} bars": divided_tables[f'Run {i}']
