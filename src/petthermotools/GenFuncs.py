@@ -817,8 +817,8 @@ def _ensure_julia_main_ready():
             using Pkg
             Pkg.activate("{jl_env_path}")
             using MAGEMinCalc
-            if pkgversion(MAGEMinCalc) != v"0.6.4"
-                error("Incorrect version! Expected v0.6.4. Please run ptt.update_MAGEMinCalc()")
+            if pkgversion(MAGEMinCalc) != v"0.6.5"
+                error("Incorrect version! Expected v0.6.5. Please run ptt.update_MAGEMinCalc()")
             end
         """)
 
@@ -880,11 +880,12 @@ def activate_petthermotools_env():
     Public API: Smart Activator. Boots the main Julia session AND the
     Distributed worker pool (for multi_path_julia/barometry-style calls).
 
-    No longer required before equilibrate/equilibrate_multi or a MAGEMin
-    findLiq_multi call -- both self-initialise the lightweight main-session
-    path on first use (see _ensure_julia_main_ready's docstring). Still
-    useful/necessary before path()/crystallisation/barometry-style calls
-    that use the Distributed pool this also boots.
+    No longer required before equilibrate/equilibrate_multi, a MAGEMin
+    findLiq_multi call or a MAGEMin phaseDiagram_calc -- these self-initialise
+    the lightweight main-session path on first use (see
+    _ensure_julia_main_ready's docstring). Still useful/necessary before
+    path()/crystallisation/barometry-style calls that use the Distributed pool
+    this also boots.
 
     Pre-loads Mac/Linux. Defers Windows to protect MELTS multiprocessing.
 

@@ -358,6 +358,59 @@ def _equilibrate_task_v2(q, task, *, Model = None, fO2_buffer = None,
     q.put([Results, AffinityOut, task.row_id])
 
 
+_MAGEMIN_OXIDES = ['SiO2_Liq', 'Al2O3_Liq', 'CaO_Liq', 'MgO_Liq', 'FeOt_Liq', 'K2O_Liq', 'Na2O_Liq',
+                   'TiO2_Liq', 'O', 'Cr2O3_Liq', 'H2O_Liq']
+
+
+def _MAGEMin_bulk_rows(comp, Model, length = 1):
+    '''
+    Bulk composition(s) in MAGEMinCalc's oxide order (wt%, one row per calculation): SiO2, Al2O3,
+    CaO, MgO, FeOt, K2O, Na2O, TiO2, O, Cr2O3 and, except for Weller2024 (igad), H2O. O is the
+    excess oxygen of the Fe3+ (Fe2O3 = 159.69 g/mol). `comp` is a comp_fix-ed dict (repeated
+    `length` times) or DataFrame (one row each).
+    '''
+    oxides = _MAGEMIN_OXIDES[:-1] if Model == "Weller2024" else _MAGEMIN_OXIDES
+    O = comp['Fe3Fet_Liq']*(((159.69/2)/71.844)*comp['FeOt_Liq'] - comp['FeOt_Liq'])
+    if type(comp) == dict:
+        values = {**comp, 'O': O}
+        rows = np.array([[values[ox] for ox in oxides]], dtype = float)
+        return np.tile(rows, (length, 1)) if length > 1 else rows
+    return comp.assign(O = O)[oxides].astype(float).values
+
+
+def _equilibrate_MAGEMin_raw(bulk_rows, T_C, P_bar, Model, fO2_buffer = None, fO2_offset = None,
+                             Suppress = None):
+    '''
+    One MAGEMinCalc.equilibrate call on the main Julia session (MAGEMin_C threads over the
+    points). `bulk_rows` from _MAGEMin_bulk_rows; T_C and P_bar one per row; fO2_buffer in
+    MAGEMin's names ('qfm', 'nno'). Returns MAGEMinCalc's raw dict of pandas DataFrames, before
+    stich; its 'Conditions' table includes MAGEMin_C's 'status' (0 = converged).
+    '''
+    # Loads MAGEMinCalc onto the main embedded Julia session (and sets PYTHON_JULIACALL_THREADS
+    # before juliacall's first import, so multi_point_minimization's internal threading actually
+    # runs) if not already done; see _ensure_julia_main_ready's own docstring for why this is the
+    # lightweight, no-Distributed path.
+    _ensure_julia_main_ready()
+    from juliacall import Main as jl
+
+    collect = jl.seval("collect")
+    T_C = np.atleast_1d(np.asarray(T_C, dtype = float))
+    P_kbar = np.atleast_1d(np.asarray(P_bar, dtype = float))/1000.0
+    if isinstance(fO2_offset, np.ndarray):
+        fO2_offset = collect(fO2_offset.astype(float))
+
+    # A plain Python list arrives in juliacall as a lazy PyList{Any}, which does NOT satisfy the
+    # Julia Union{Nothing, Vector{String}} type -- confirmed directly (TypeError at the call below
+    # without this). jl.seval("Vector{String}") is the actual Julia type/constructor; calling it
+    # forces element-wise str -> String conversion, not just a Vector{Any} wrapper.
+    suppress_jl = jl.seval("Vector{String}")(Suppress) if Suppress is not None else None
+
+    Output = jl.MAGEMinCalc.equilibrate(bulk = collect(bulk_rows), P_kbar = collect(P_kbar),
+                                        T_C = collect(T_C), fo2_buffer = fO2_buffer,
+                                        fo2_offset = fO2_offset, Model = Model, suppress = suppress_jl)
+    return dict(Output)
+
+
 def equilibrate_multi(cores = MAX_WORKERS, Model = "MELTSv1.0.2", bulk = None, T_C = None, P_bar = None,
                       Fe3Fet_init = None, H2O_init = None, CO2_init = None,
                       Fe3Fet_Liq = None, H2O_Liq = None, CO2_Liq = None, fO2_buffer = None, fO2_offset = None,
@@ -761,54 +814,17 @@ def equilibrate_multi(cores = MAX_WORKERS, Model = "MELTSv1.0.2", bulk = None, T
         # this branch only worked if the user had separately called
         # activate_petthermotools_env() first; see _ensure_julia_main_ready's
         # own docstring for why this is the lightweight, no-Distributed path.
-        _ensure_julia_main_ready()
-        from juliacall import Main as jl, convert as jlconvert
-
         if Suppress_except is not None:
             raise ValueError("Suppress_except has no MAGEMin equivalent -- MAGEMinCalc's "
                               "suppress (wired through MAGEMin_C's remove_phases) is always "
                               "a blacklist of phases to remove, not a whitelist. Use Suppress "
                               "alone for a MAGEMin Model.")
 
-        comp['O'] = comp['Fe3Fet_Liq']*(((159.69/2)/71.844)*comp['FeOt_Liq'] - comp['FeOt_Liq'])
-
-        if type(comp) == dict:
-            if Model == "Weller2024":
-                bulk = np.array([[comp['SiO2_Liq'], comp['Al2O3_Liq'], comp['CaO_Liq'], comp['MgO_Liq'], comp['FeOt_Liq'], comp['K2O_Liq'], comp['Na2O_Liq'], comp['TiO2_Liq'], comp['O'], comp['Cr2O3_Liq']]], dtype=float)
-            else:
-                bulk = np.array([[comp['SiO2_Liq'], comp['Al2O3_Liq'], comp['CaO_Liq'], comp['MgO_Liq'], comp['FeOt_Liq'], comp['K2O_Liq'], comp['Na2O_Liq'], comp['TiO2_Liq'], comp['O'], comp['Cr2O3_Liq'], comp['H2O_Liq']]], dtype = float)
-            
-            # If a length is specified and is greater than 1, copy the row 'length' times
-            if length > 1:
-                bulk = np.tile(bulk, (length, 1))
-        else:
-            if Model == "Weller2024":
-                bulk = comp[['SiO2_Liq', 'Al2O3_Liq', 'CaO_Liq', 'MgO_Liq', 'FeOt_Liq', 'K2O_Liq', 'Na2O_Liq', 'TiO2_Liq', 'O', 'Cr2O3_Liq']].astype(float).values
-            else:
-                bulk = comp[['SiO2_Liq', 'Al2O3_Liq', 'CaO_Liq', 'MgO_Liq', 'FeOt_Liq', 'K2O_Liq', 'Na2O_Liq', 'TiO2_Liq', 'O', 'Cr2O3_Liq', 'H2O_Liq']].astype(float).values
-
-        # print(np.shape(bulk))
-        bulk_jl = jl.seval("collect")(bulk)
-
-        if type(T_C) == np.ndarray:
-            T_C = jl.seval("collect")(T_C)
-        if type(P_bar) == np.ndarray:
-            P_kbar = jl.seval("collect")(P_bar/1000.0)
-        else:
-            P_kbar = P_bar/1000.0
-        if type(fO2_offset) == np.ndarray:
-            fO2_offset = jl.seval("collect")(fO2_offset)
-
-        # A plain Python list arrives in juliacall as a lazy PyList{Any},
-        # which does NOT satisfy the Julia Union{Nothing, Vector{String}}
-        # type -- confirmed directly (TypeError at the call below without
-        # this). jl.seval("Vector{String}") is the actual Julia type/
-        # constructor; calling it forces element-wise str -> String
-        # conversion, not just a Vector{Any} wrapper.
-        suppress_jl = jl.seval("Vector{String}")(Suppress) if Suppress is not None else None
-
-        Output = jl.MAGEMinCalc.equilibrate(bulk = bulk_jl, P_kbar = P_kbar, T_C = T_C, fo2_buffer = fO2_buffer, fo2_offset = fO2_offset, Model = Model, suppress = suppress_jl)
-        Output = dict(Output)
+        Output = _equilibrate_MAGEMin_raw(_MAGEMin_bulk_rows(comp, Model, length), T_C, P_bar, Model,
+                                          fO2_buffer = fO2_buffer, fO2_offset = fO2_offset,
+                                          Suppress = Suppress)
+        # MAGEMinCalc >= 0.6.5 adds MAGEMin_C's per-point convergence flag; not part of this output
+        Output['Conditions'] = Output['Conditions'].drop(columns = 'status', errors = 'ignore')
         Combined = stich(Output, Model = Model)
 
         if copy_columns is not None:

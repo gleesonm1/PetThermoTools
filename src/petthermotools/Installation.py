@@ -183,7 +183,7 @@ def install_MAGEMinCalc():
             if pkg.name == "MAGEMinCalc" && pkg.is_tracking_path
                 @warn "MAGEMinCalc in ~/.petthermotools_julia_env is currently " *
                       "a local development dependency, tracking $(pkg.source). " *
-                      "This will replace it with the published v0.6.4 release " *
+                      "This will replace it with the published v0.6.5 release " *
                       "from GitHub. Since this Julia environment is shared by " *
                       "EVERY Python environment on this machine (not just the " *
                       "one running this function), that change affects all of " *
@@ -193,11 +193,11 @@ def install_MAGEMinCalc():
 
         # Install MAGEMinCalc and dependencies
         try
-            Pkg.add(url="https://github.com/gleesonm1/MAGEMinCalc.git", rev="v0.6.4")
+            Pkg.add(url="https://github.com/gleesonm1/MAGEMinCalc.git", rev="v0.6.5")
         catch e
             @warn "Failed to install MAGEMinCalc via HTTPS, retrying..." exception=e
             ENV["JULIA_SSL_CA_ROOTS_PATH"] = ""
-            Pkg.add(url="https://github.com/gleesonm1/MAGEMinCalc.git", rev="v0.6.4")
+            Pkg.add(url="https://github.com/gleesonm1/MAGEMinCalc.git", rev="v0.6.5")
         end
 
         Pkg.add(name = "MAGEMin_C", version="2.2.6")
@@ -251,7 +251,7 @@ def update_MAGEMinCalc():
             if pkg.name == "MAGEMinCalc" && pkg.is_tracking_path
                 @warn "MAGEMinCalc in ~/.petthermotools_julia_env is currently " *
                       "a local development dependency, tracking $(pkg.source). " *
-                      "This will replace it with the published v0.6.4 release " *
+                      "This will replace it with the published v0.6.5 release " *
                       "from GitHub. Since this Julia environment is shared by " *
                       "EVERY Python environment on this machine (not just the " *
                       "one running this function), that change affects all of " *
@@ -261,11 +261,11 @@ def update_MAGEMinCalc():
 
         # Install MAGEMinCalc and dependencies
         try
-            Pkg.add(url="https://github.com/gleesonm1/MAGEMinCalc.git", rev="v0.6.4")
+            Pkg.add(url="https://github.com/gleesonm1/MAGEMinCalc.git", rev="v0.6.5")
         catch e
             @warn "Failed to install MAGEMinCalc via HTTPS, retrying..." exception=e
             ENV["JULIA_SSL_CA_ROOTS_PATH"] = ""
-            Pkg.add(url="https://github.com/gleesonm1/MAGEMinCalc.git", rev="v0.6.4")
+            Pkg.add(url="https://github.com/gleesonm1/MAGEMinCalc.git", rev="v0.6.5")
         end
 
         Pkg.add(name = "MAGEMin_C", version="2.2.6")

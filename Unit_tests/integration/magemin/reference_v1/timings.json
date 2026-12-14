@@ -1,0 +1,28 @@
+{
+  "timings_s": {
+    "activate_petthermotools_env": 9.144250249984907,
+    "pd_green2025_dry (first_call)": 27.060416542022722,
+    "pd_green2025_dry (repeat)": 11.198792874987703,
+    "pd_green2025_wet_FMQ (repeat)": 20.063264291005908,
+    "pd_weller2024_dry (repeat)": 14.72301529199467,
+    "isobaric_crystallisation": 10.26345025000046,
+    "AdiabaticDecompressionMelting": 14.138876666984288
+  },
+  "machine": "macOS-26.2-arm64-arm-64bit",
+  "python": "3.11.0",
+  "petthermotools": "1.3.11",
+  "MAGEMinCalc": "0.6.4",
+  "MAGEMin_C": "2.2.6",
+  "julia_threads": 1,
+  "julia_workers": 4,
+  "T_grid_C": [
+    900.0,
+    1300.0,
+    21
+  ],
+  "P_grid_bar": [
+    500.0,
+    10000.0,
+    21
+  ]
+}

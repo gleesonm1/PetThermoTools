@@ -1,9 +1,9 @@
 """
 Tier A tests for which code phaseDiagram_calc runs (no alphaMELTS needed).
 
-phaseDiagram_calc runs the isobar-chain code for the MELTS models and passes every other model
-(MAGEMin, and the nGibbs models, whose names also contain "MELTS") to phaseDiagram_calc_v1. The
-old names phaseDiagram_calc_v2 / phaseDiagram_refine_v2 must keep working.
+phaseDiagram_calc runs the isobar-chain code for the MELTS models, _phaseDiagram_calc_MAGEMin for
+the MAGEMin models, and passes the nGibbs models (whose names also contain "MELTS") to
+phaseDiagram_calc_v1. The old names phaseDiagram_calc_v2 / phaseDiagram_refine_v2 must keep working.
 """
 import numpy as np
 import pandas as pd
@@ -42,8 +42,20 @@ def chain_calls(monkeypatch):
     return calls
 
 
-@pytest.mark.parametrize("Model", ["Green2025", "Weller2024", "nMELTSv1.0.2", "nMELTSv1.2.0NoProp"])
-def test_non_alphamelts_models_go_to_v1_with_their_own_options(Model, v1_calls, chain_calls):
+@pytest.mark.parametrize("Model", ["Green2025", "Weller2024"])
+def test_magemin_models_go_to_the_magemin_function(Model, monkeypatch, v1_calls, chain_calls):
+    calls = []
+    monkeypatch.setattr(PD, "_phaseDiagram_calc_MAGEMin", lambda **kw: calls.append(kw) or "MAGEMin result")
+    out = ptt.phaseDiagram_calc(Model=Model, bulk=BASALT, T_C=[1000.0], P_bar=[1000.0],
+                                refine=2, cores=2, Fe3Fet_Liq=0.2)
+    assert out == "MAGEMin result"
+    assert not v1_calls and not chain_calls
+    (kw,) = calls
+    assert (kw['Model'], kw['refine'], kw['cores'], kw['Fe3Fet_init']) == (Model, 2, 2, 0.2)
+
+
+@pytest.mark.parametrize("Model", ["nMELTSv1.0.2", "nMELTSv1.2.0NoProp"])
+def test_ngibbs_models_go_to_v1_with_their_own_options(Model, v1_calls, chain_calls):
     out = ptt.phaseDiagram_calc(Model=Model, bulk=BASALT, T_C=[1000.0], P_bar=[1000.0],
                                 i_max=4, refine=2, cores=2)
     assert out == "v1 result"
