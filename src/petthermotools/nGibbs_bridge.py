@@ -38,6 +38,16 @@ _NGIBBS_AVAILABLE = importlib.util.find_spec("ngibbs") is not None
 _NGIBBS_LOADED = False
 _nGibbs_models = {'nMELTSv1.0.2': None, 'nMELTSv1.2.0': None} if _NGIBBS_AVAILABLE else {}
 
+# Which engine computes the per-phase/bulk thermodynamic properties of nGibbs runs (Models without the
+# 'NoProp' suffix):
+#   'internal'   -- nGibbs' own vectorised MELTS EOS, evaluated in the same ForwardMB call as the phase
+#                   assemblage (ForwardMB(..., outputs=['ptt_props'])). No alphaMELTS needed.
+#   'alphaMELTS' -- alphaMELTS' calcPhaseProperties on the nGibbs assemblages, via
+#                   petthermotools.MELTS.calc_phase_props_MELTS(_parallel) (see add_phase_props). Default.
+# Override per call with nGibbsAPI(..., prop_engine=...), or globally by setting this attribute.
+NGIBBS_PROP_ENGINE = 'alphaMELTS'
+_PROP_ENGINES = ('internal', 'alphaMELTS')
+
 ALLOWED_MELTS_OXIDES = None
 REQUIRED_MELTS_OXIDES = None
 grid_sample_explicit = None
@@ -60,14 +70,31 @@ def _ensure_ngibbs_loaded():
         )
     from ngibbs.config.constants import ALLOWED_MELTS_OXIDES as _allowed, REQUIRED_MELTS_OXIDES as _required
     from ngibbs.utils.math_utils import grid_sample_explicit as _gse, grid_sample as _gs # Helpers. Grid Sample used elsewhere.
-    from ngibbs.engine.API import MELTS102EmulatorCPU, MELTS120EmulatorCPU
+    from ngibbs import make_ngibbs  # noqa: F401 -- fails here, not mid-calculation, on a pre-1.0 nGibbs
     ALLOWED_MELTS_OXIDES = _allowed
     REQUIRED_MELTS_OXIDES = _required
     grid_sample_explicit = _gse
     _grid_sample_real = _gs
-    _nGibbs_models['nMELTSv1.0.2'] = MELTS102EmulatorCPU
-    _nGibbs_models['nMELTSv1.2.0'] = MELTS120EmulatorCPU
     _NGIBBS_LOADED = True
+
+
+# PTT model name -> nGibbs registry name
+_NGIBBS_REGISTRY_NAMES = {'nMELTSv1.0.2': 'MELTS102', 'nMELTSv1.2.0': 'MELTS120'}
+
+
+def _get_model(modelname):
+    """The nGibbs emulator for `modelname`, created on first use.
+
+    make_ngibbs downloads a model from Hugging Face the first time it is created (MELTS102 ~143 MB,
+    MELTS120 ~78 MB) and holds its networks in memory, so each model is only created when a calculation
+    asks for it: using one model never downloads or loads the other."""
+    _ensure_ngibbs_loaded()
+    model = _nGibbs_models[modelname]
+    if model is None:
+        from ngibbs import make_ngibbs
+        # make_ngibbs picks the newest compatible version and downloads it from Hugging Face on first use.
+        model = _nGibbs_models[modelname] = make_ngibbs(_NGIBBS_REGISTRY_NAMES[modelname], device='cpu')
+    return model
 
 
 def grid_sample(*args, **kwargs):
@@ -135,7 +162,7 @@ def handle_kwargs(modelname="nMELTSv1.0.2", CO2_OK=False, verbose=False, **kwarg
                 if verbose:
                     print(f"Phase suppression not supported by nGibbs, although new models may be trained for your use case. Email: benjthyer@gmail.com")
                     print(f"Phases in the {modelname} isothermal Cr-bearing model:")
-                    print(_nGibbs_models[modelname].cr.isothermal_emulator.ml_indexer.all_phases)
+                    print(_get_model(modelname).cr.isothermal_emulator.ml_indexer.all_phases)
                  #This can be specified further when not all emulators share the same phase. But they probably should...
             else:
                 col = find_oxide_cols(key)
@@ -521,9 +548,14 @@ def _concat_ptt_tables(tables):
     }
 
 
-def run_nGibbs(P, T, comp, overrides={}, Model="nMELTSv1.2.0NoProp", is_path=False, label=None, find_liquidus=False, verbose=False):
+def run_nGibbs(P, T, comp, overrides={}, Model="nMELTSv1.2.0NoProp", is_path=False, label=None, find_liquidus=False, verbose=False,
+               prop_engine=None):
     """
     Run nGibbs for a 1D-2D PTX grid.
+
+    prop_engine : {'internal', 'alphaMELTS'} or None
+                  Engine for the phase/bulk thermodynamic properties when Model has no 'NoProp' suffix.
+                  None → module default ``NGIBBS_PROP_ENGINE`` ('alphaMELTS').
 
     is_path=True  → P and T are correlated step-by-step (PT path / single point).
                     Scalar P or T is broadcast to match the length of the other.
@@ -540,6 +572,13 @@ def run_nGibbs(P, T, comp, overrides={}, Model="nMELTSv1.2.0NoProp", is_path=Fal
     else:
         modelname = Model
         run_props = True
+    prop_engine = NGIBBS_PROP_ENGINE if prop_engine is None else prop_engine
+    if prop_engine not in _PROP_ENGINES:
+        raise ValueError(f"prop_engine must be one of {_PROP_ENGINES}, got {prop_engine!r}")
+    # Internal EOS: properties come out of the same ForwardMB call, before any trimming/splitting below, as
+    # '<phase>_prop' DataFrames that those steps then carry along like every other table.
+    internal_props = run_props and prop_engine == 'internal'
+    alphamelts_props = run_props and prop_engine == 'alphaMELTS'
 
     if modelname == 'nMELTSv1.2.0':
         CO2_OK = True
@@ -724,8 +763,8 @@ def run_nGibbs(P, T, comp, overrides={}, Model="nMELTSv1.2.0NoProp", is_path=Fal
         input_array = np.delete(input_array, delIDX, axis=1)
         headers = [h for i, h in enumerate(headers) if i not in delIDX]
 
-    nGibbs_output = _nGibbs_models[modelname].ForwardMB( # Support ForwardNN for phase diagrams? May be cleaner. Speed is no issue. 
-            input_array, headers=headers, outputs=["ptt_out"]
+    nGibbs_output = _get_model(modelname).ForwardMB( # Support ForwardNN for phase diagrams? May be cleaner. Speed is no issue. 
+            input_array, headers=headers, outputs=["ptt_props"] if internal_props else ["ptt_out"]
         )["ptt_out"]
 
     _is_parallel = isinstance(comp, pd.DataFrame)
@@ -761,7 +800,7 @@ def run_nGibbs(P, T, comp, overrides={}, Model="nMELTSv1.2.0NoProp", is_path=Fal
             else:
                 # fO2 / composition grids: divide → trim each sub-table by P → re-merge.
                 # This keeps add_phase_props to a single call on the already-trimmed data.
-                divided = _nGibbs_models[modelname].divide_ptt_tables(nGibbs_output, tableNo)
+                divided = _get_model(modelname).divide_ptt_tables(nGibbs_output, tableNo)
                 trimmed_list = []
                 for i in range(n_groups):
                     sub = divided[f'Run {i}']
@@ -773,12 +812,12 @@ def run_nGibbs(P, T, comp, overrides={}, Model="nMELTSv1.2.0NoProp", is_path=Fal
                 tableNo = np.repeat(np.arange(n_groups), sizes)
                 nGibbs_output = _concat_ptt_tables(trimmed_list)
 
-        if run_props:
+        if alphamelts_props:
             nGibbs_output = add_phase_props(nGibbs_output, Model=modelname)
 
         
         divide_name = grouping_column.split('(')[0]
-        divided_tables = _nGibbs_models[modelname].divide_ptt_tables(nGibbs_output, tableNo)
+        divided_tables = _get_model(modelname).divide_ptt_tables(nGibbs_output, tableNo)
         if divide_name == 'Pressure':
             return {
                 f"P = {uniq:.1f} bars": divided_tables[f'Run {i}']
@@ -794,7 +833,7 @@ def run_nGibbs(P, T, comp, overrides={}, Model="nMELTSv1.2.0NoProp", is_path=Fal
         if find_liquidus and not _is_parallel:
             nGibbs_output = trim_superliquidus(nGibbs_output, grouping_column=None)
 
-        if run_props:
+        if alphamelts_props:
             nGibbs_output = add_phase_props(nGibbs_output, Model=modelname)
 
         return nGibbs_output
@@ -833,7 +872,10 @@ def add_phase_props(
     n_workers=None,
 ):
     """
-    Augment a PTT/nGibbs output dict with per-phase MELTS thermodynamic properties.
+    Augment a PTT/nGibbs output dict with per-phase MELTS thermodynamic properties, using alphaMELTS.
+
+    This is the ``prop_engine='alphaMELTS'`` route (the default). With ``prop_engine='internal'`` nGibbs runs
+    instead compute the same tables with nGibbs' vectorised MELTS EOS inside the forward pass.
 
     Wraps ``calc_phase_props_MELTS`` (serial) or ``calc_phase_props_MELTS_parallel``
     and returns the same ``Results`` dict with ``'<phase>_prop'`` DataFrames and an
@@ -906,9 +948,14 @@ def nGibbsAPI(Model="nMELTSv1.0.2NoProp", comp=None, T_C=None, T_path_C=None, T_
               P_min_bar=None, P_max_bar=None, P_num=None,
               Fe3Fet_init=None, H2O_init=None, CO2_init=None,
               Fe3Fet_Liq=None, H2O_Liq=None, CO2_Liq=None, fO2_buffer=None, fO2_offset=None,
-              Suppress=None, Suppress_except=None, label=None, find_liquidus=False, verbose=False, **kwargs):
+              Suppress=None, Suppress_except=None, label=None, find_liquidus=False, verbose=False, prop_engine=None, **kwargs):
 
-    """nGibbsAPI that receives similar input to PTT's MELTS API"""
+    """nGibbsAPI that receives similar input to PTT's MELTS API.
+
+    Models without the 'NoProp' suffix also return per-phase ('<phase>_prop') and bulk ('Conditions') thermodynamic
+    properties. ``prop_engine`` picks how: 'alphaMELTS' (the default via ``NGIBBS_PROP_ENGINE``) or 'internal'
+    (nGibbs' vectorised MELTS EOS).
+    """
 
     _ensure_ngibbs_loaded()
 
@@ -944,5 +991,6 @@ def nGibbsAPI(Model="nMELTSv1.0.2NoProp", comp=None, T_C=None, T_path_C=None, T_
     )
 
     return run_nGibbs(P_vec, T_vec, comp=comp, overrides=overrides, Model=Model,
-                      is_path=is_path, label=label, find_liquidus=find_liquidus, verbose=verbose)
+                      is_path=is_path, label=label, find_liquidus=find_liquidus, verbose=verbose,
+                      prop_engine=prop_engine)
 
