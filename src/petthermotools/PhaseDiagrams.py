@@ -830,7 +830,7 @@ def _phaseDiagram_calc_MAGEMin(Model, bulk, T_C, P_bar, T_min_C, T_max_C, T_num,
     P_flat = np.round(np.asarray(P, dtype=float).T.flatten(), 2)
     n = len(T_flat)
 
-    # One offset for the whole grid: MAGEMinCalc.equilibrate (v0.6.5) fails when given one
+    # One offset for the whole grid: MAGEMinCalc.equilibrate (v0.7.0) fails when given one
     # offset per point (it wraps the vector in another vector).
     if isinstance(fO2_offset, np.ndarray) and len(np.unique(fO2_offset)) > 1:
         raise ValueError("For MAGEMin models fO2_offset must be a single value.")
@@ -840,21 +840,16 @@ def _phaseDiagram_calc_MAGEMin(Model, bulk, T_C, P_bar, T_min_C, T_max_C, T_num,
     row = 100.0 * row / row.sum()
 
     batches, rows_done, errors = [], [], []
-    starts = range(0, n, _MAGEMIN_BATCH_POINTS)
-    pbar = tqdm(total=n, desc="phaseDiagram_calc")
-    try:
-        for start in starts:
-            rows = np.arange(start, min(start + _MAGEMIN_BATCH_POINTS, n))
-            try:
-                batches.append(_equilibrate_MAGEMin_raw(
-                    np.tile(row, (len(rows), 1)), T_flat[rows], P_flat[rows], Model,
-                    fO2_buffer=fO2_buffer, fO2_offset=offset, Suppress=Suppress))
-                rows_done.append(rows)
-            except Exception as e:         # keep the other batches; these points stay NaN
-                errors.append(f"points {rows[0]}-{rows[-1]}: {type(e).__name__}: {e}")
-            pbar.update(len(rows))
-    finally:
-        pbar.close()
+    # No progress bar here: MAGEMin_C prints its own "Computing N points..." bar for each batch.
+    for start in range(0, n, _MAGEMIN_BATCH_POINTS):
+        rows = np.arange(start, min(start + _MAGEMIN_BATCH_POINTS, n))
+        try:
+            batches.append(_equilibrate_MAGEMin_raw(
+                np.tile(row, (len(rows), 1)), T_flat[rows], P_flat[rows], Model,
+                fO2_buffer=fO2_buffer, fO2_offset=offset, Suppress=Suppress))
+            rows_done.append(rows)
+        except Exception as e:             # keep the other batches; these points stay NaN
+            errors.append(f"points {rows[0]}-{rows[-1]}: {type(e).__name__}: {e}")
     for message in errors:
         print(f"phaseDiagram_calc: MAGEMin raised an error for {message}")
 
@@ -1607,7 +1602,7 @@ def animate_phaseDiagram(base_kwargs, frame_kwargs, P_units="bar", T_units="C",
 
     priority_order = [
         'Liq', 'Ol', 'Opx', 'Cpx', 'Grt', 'Sp', 'Kspar', 'Qtz', 'Rhm', 'Apa',
-        'Ol2', 'Plag', 'Cpx2', 'Plag2', 'Sp2', 'Kspar2', 'Grt2', 'Rhm2', 'Qtz2',
+        'Ol2', 'Plag', 'Cpx2', 'Cpx3', 'Plag2', 'Sp2', 'Kspar2', 'Grt2', 'Rhm2', 'Qtz2',
         'Opx2', 'Apa2', 'Fl', 'Liq2', 'Liq3', 'Liq4', 'Fsp', 'Fsp2'
     ]
 
