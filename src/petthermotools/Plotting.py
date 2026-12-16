@@ -759,7 +759,7 @@ def phase_plot(Results, x_axis = None, y_axis = None, cmap = "Reds", lines = Fal
 def plot_phaseDiagram_multi(Combined_data, P_units="bar", T_units="C", colormap='Reds', label=True):
     priority_order = [
         'Liq', 'Ol', 'Opx', 'Cpx', 'Grt', 'Sp', 'Kspar', 'Qtz', 'Rhm', 'Apa', 
-        'Ol2', 'Plag', 'Cpx2', 'Plag2', 'Sp2', 'Kspar2', 'Grt2', 'Rhm2', 'Qtz2', 
+        'Ol2', 'Plag', 'Cpx2', 'Cpx3', 'Plag2', 'Sp2', 'Kspar2', 'Grt2', 'Rhm2', 'Qtz2', 
         'Opx2', 'Apa2', 'Fl', 'Liq2', 'Liq3', 'Liq4', 'Fsp', 'Fsp2'
     ]
     
@@ -911,7 +911,7 @@ def plot_phaseDiagram(Combined = None, P_units = "bar", T_units = "C",
     # --- MODIFICATION 1: Sort internal phases within each cell sequence ---
     priority_order = [
         'Liq', 'Ol', 'Opx', 'Cpx', 'Grt', 'Sp', 'Kspar', 'Qtz', 'Rhm', 'Apa', 
-        'Ol2', 'Plag', 'Cpx2', 'Plag2', 'Sp2', 'Kspar2', 'Grt2', 'Rhm2', 'Qtz2', 
+        'Ol2', 'Plag', 'Cpx2', 'Cpx3', 'Plag2', 'Sp2', 'Kspar2', 'Grt2', 'Rhm2', 'Qtz2', 
         'Opx2', 'Apa2', 'Fl', 'Liq2', 'Liq3', 'Liq4', 'Fsp', 'Fsp2'
     ]
     def sort_assemblage(s):

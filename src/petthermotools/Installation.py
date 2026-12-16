@@ -10,6 +10,7 @@ import subprocess
 import platform
 from petthermotools.Path_wrappers import *
 from petthermotools.Compositions import *
+from petthermotools.GenFuncs import _MAGEMINCALC_VERSION, _MAGEMIN_C_VERSION
 
 def install_MAGEMinCalc_VICTOR():
     '''
@@ -183,7 +184,7 @@ def install_MAGEMinCalc():
             if pkg.name == "MAGEMinCalc" && pkg.is_tracking_path
                 @warn "MAGEMinCalc in ~/.petthermotools_julia_env is currently " *
                       "a local development dependency, tracking $(pkg.source). " *
-                      "This will replace it with the published v0.6.4 release " *
+                      "This will replace it with the published v{_MAGEMINCALC_VERSION} release " *
                       "from GitHub. Since this Julia environment is shared by " *
                       "EVERY Python environment on this machine (not just the " *
                       "one running this function), that change affects all of " *
@@ -193,14 +194,14 @@ def install_MAGEMinCalc():
 
         # Install MAGEMinCalc and dependencies
         try
-            Pkg.add(url="https://github.com/gleesonm1/MAGEMinCalc.git", rev="v0.6.4")
+            Pkg.add(url="https://github.com/gleesonm1/MAGEMinCalc.git", rev="v{_MAGEMINCALC_VERSION}")
         catch e
             @warn "Failed to install MAGEMinCalc via HTTPS, retrying..." exception=e
             ENV["JULIA_SSL_CA_ROOTS_PATH"] = ""
-            Pkg.add(url="https://github.com/gleesonm1/MAGEMinCalc.git", rev="v0.6.4")
+            Pkg.add(url="https://github.com/gleesonm1/MAGEMinCalc.git", rev="v{_MAGEMINCALC_VERSION}")
         end
 
-        Pkg.add(name = "MAGEMin_C", version="2.2.6")
+        Pkg.add(name = "MAGEMin_C", version="{_MAGEMIN_C_VERSION}")
 
         # Pin Parsers to the 2.x line. CSV 0.10.x (pulled in transitively via
         # MAGEMin_C) still depends on WeakRefStrings, which does not yet support
@@ -251,7 +252,7 @@ def update_MAGEMinCalc():
             if pkg.name == "MAGEMinCalc" && pkg.is_tracking_path
                 @warn "MAGEMinCalc in ~/.petthermotools_julia_env is currently " *
                       "a local development dependency, tracking $(pkg.source). " *
-                      "This will replace it with the published v0.6.4 release " *
+                      "This will replace it with the published v{_MAGEMINCALC_VERSION} release " *
                       "from GitHub. Since this Julia environment is shared by " *
                       "EVERY Python environment on this machine (not just the " *
                       "one running this function), that change affects all of " *
@@ -261,14 +262,14 @@ def update_MAGEMinCalc():
 
         # Install MAGEMinCalc and dependencies
         try
-            Pkg.add(url="https://github.com/gleesonm1/MAGEMinCalc.git", rev="v0.6.4")
+            Pkg.add(url="https://github.com/gleesonm1/MAGEMinCalc.git", rev="v{_MAGEMINCALC_VERSION}")
         catch e
             @warn "Failed to install MAGEMinCalc via HTTPS, retrying..." exception=e
             ENV["JULIA_SSL_CA_ROOTS_PATH"] = ""
-            Pkg.add(url="https://github.com/gleesonm1/MAGEMinCalc.git", rev="v0.6.4")
+            Pkg.add(url="https://github.com/gleesonm1/MAGEMinCalc.git", rev="v{_MAGEMINCALC_VERSION}")
         end
 
-        Pkg.add(name = "MAGEMin_C", version="2.2.6")
+        Pkg.add(name = "MAGEMin_C", version="{_MAGEMIN_C_VERSION}")
 
         # Pin Parsers to the 2.x line. CSV 0.10.x (pulled in transitively via
         # MAGEMin_C) still depends on WeakRefStrings, which does not yet support

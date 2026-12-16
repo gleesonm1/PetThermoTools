@@ -6,7 +6,7 @@ from petthermotools.Path import *
 from petthermotools.MELTS import *
 from petthermotools.MELTS import _MODEL_CODES
 from petthermotools.core_config import MAX_WORKERS, resolve_cores
-from petthermotools.Liq import equilibrate_multi_v2
+from petthermotools.Liq import equilibrate_multi_v2, _MAGEMin_bulk_rows, _equilibrate_MAGEMin_raw
 from petthermotools.mp_utils import run_tasks, TaskStatus
 import itertools
 import platform
@@ -87,7 +87,8 @@ def phaseDiagram_calc_v1(cores = None, Model = None, bulk = None, T_C = None, P_
     """
     The original phaseDiagram_calc (up to v1.3.10), kept for comparison and for one release.
     For MELTS models phaseDiagram_calc now uses isobar chains (faster, no failed points in the
-    2026-12 tests); for MAGEMin and nGibbs models phaseDiagram_calc still calls this function.
+    2026-12 tests), and for MAGEMin models it uses MAGEMinCalc.equilibrate (2026-12); for nGibbs
+    models phaseDiagram_calc still calls this function.
 
     Calculates a Phase Diagram (P-T grid) for a given bulk composition using MELTS or MAGEMinCalc
     via parallel processing.
@@ -753,6 +754,142 @@ def _replace_rows(table, new):
     return table
 
 
+_MAGEMIN_BATCH_POINTS = 1000      # grid points per MAGEMinCalc.equilibrate call
+
+
+def _julia_thread_count():
+    """Threads of the embedded Julia session. Only call after a MAGEMin calculation:
+    PetThermoTools sets the thread count (PYTHON_JULIACALL_THREADS) just before juliacall's
+    first import, and importing it earlier would start Julia with one thread."""
+    from juliacall import Main as jl
+    return int(jl.seval("Threads.nthreads()"))
+
+
+def _concat_MAGEMin_raw(batches):
+    """Join raw MAGEMinCalc.equilibrate outputs (dicts of DataFrames, one per batch) row-wise.
+
+    A phase absent from a batch gets zero rows there, as MAGEMinCalc gives for points where a
+    phase it found elsewhere in the same call is not stable."""
+    columns = {}
+    for raw in batches:
+        for key, df in raw.items():
+            columns.setdefault(key, list(df.columns))
+    joined = {}
+    for key, cols in columns.items():
+        frames = [raw[key] if key in raw else
+                  pd.DataFrame(np.zeros((len(raw['Conditions']), len(cols))), columns=cols)
+                  for raw in batches]
+        joined[key] = pd.concat(frames, ignore_index=True)
+    return joined
+
+
+def _phaseDiagram_calc_MAGEMin(Model, bulk, T_C, P_bar, T_min_C, T_max_C, T_num,
+                               P_min_bar, P_max_bar, P_num, Fe3Fet_init, H2O_init, CO2_init,
+                               fO2_buffer, fO2_offset, grid, refine, Suppress, cores):
+    """phaseDiagram_calc for MAGEMin models (Green2025, Weller2024).
+
+    Every grid point is an independent equilibrium calculation, so the grid is solved with
+    MAGEMinCalc.equilibrate on the main Julia session, in batches of _MAGEMIN_BATCH_POINTS
+    points; MAGEMin_C spreads each batch over Julia's threads. No Distributed worker processes
+    are started, so activate_petthermotools_env() is not needed. The bulk is normalised to
+    100 wt% (incl. O and H2O) before it is sent, as MAGEMinCalc's path() does.
+
+    Failed points are kept with NaN values: points MAGEMin_C reports as not converged
+    (status > 0), points of a batch that raised an error, and points whose returned T and P do
+    not match the requested ones."""
+    T_C, T_min_C, T_max_C, T_num = (check_array(to_float(v)) for v in (T_C, T_min_C, T_max_C, T_num))
+    P_bar, P_min_bar, P_max_bar, P_num = (check_array(to_float(v)) for v in (P_bar, P_min_bar, P_max_bar, P_num))
+    Fe3Fet_init, H2O_init, CO2_init = (check_array(to_float(v)) for v in (Fe3Fet_init, H2O_init, CO2_init))
+    fO2_offset = check_array(to_float(fO2_offset))
+
+    if fO2_buffer is not None and fO2_buffer not in ("NNO", "FMQ", "IW"):
+        raise ValueError("fO2 buffer specified is not an allowed input. This argument can only be "
+                         "'FMQ' or 'NNO' -- if you want to offset from these buffers use the "
+                         "'fO2_offset' argument.")
+    fO2_buffer = {"FMQ": "qfm", "NNO": "nno"}.get(fO2_buffer, fO2_buffer)
+
+    if isinstance(Suppress, str):
+        raise ValueError(f"Suppress='{Suppress}' is not available for MAGEMin models; give a list of phases.")
+    if Suppress == ['rutile', 'tridymite']:          # the MELTS default; MAGEMin uses its own phase names
+        Suppress = None
+
+    comp = bulk.copy()
+    if type(comp) == pd.core.series.Series:
+        comp = comp.to_dict()
+    if type(comp) != dict:
+        raise ValueError("phaseDiagram_calc takes one bulk composition (a dict or pandas Series).")
+    comp = comp_fix(Model=Model, comp=comp, Fe3Fet_Liq=Fe3Fet_init, H2O_Liq=H2O_init, CO2_Liq=CO2_init)
+
+    # --- the flattened P-T grid, built as for the MELTS models ---
+    if T_min_C is not None:
+        T_C = np.linspace(T_min_C, T_max_C, int(T_num))
+    if P_min_bar is not None:
+        P_bar = np.linspace(P_min_bar, P_max_bar, int(P_num))
+    P, T = np.meshgrid(P_bar, T_C) if grid is True else (P_bar, T_C)
+    T_flat = np.round(np.asarray(T, dtype=float).T.flatten(), 2)
+    P_flat = np.round(np.asarray(P, dtype=float).T.flatten(), 2)
+    n = len(T_flat)
+
+    # One offset for the whole grid: MAGEMinCalc.equilibrate (v0.7.0) fails when given one
+    # offset per point (it wraps the vector in another vector).
+    if isinstance(fO2_offset, np.ndarray) and len(np.unique(fO2_offset)) > 1:
+        raise ValueError("For MAGEMin models fO2_offset must be a single value.")
+    offset = None if fO2_buffer is None else (0.0 if fO2_offset is None else float(np.ravel(fO2_offset)[0]))
+
+    row = _MAGEMin_bulk_rows(comp, Model)[0]
+    row = 100.0 * row / row.sum()
+
+    batches, rows_done, errors = [], [], []
+    # No progress bar here: MAGEMin_C prints its own "Computing N points..." bar for each batch.
+    for start in range(0, n, _MAGEMIN_BATCH_POINTS):
+        rows = np.arange(start, min(start + _MAGEMIN_BATCH_POINTS, n))
+        try:
+            batches.append(_equilibrate_MAGEMin_raw(
+                np.tile(row, (len(rows), 1)), T_flat[rows], P_flat[rows], Model,
+                fO2_buffer=fO2_buffer, fO2_offset=offset, Suppress=Suppress))
+            rows_done.append(rows)
+        except Exception as e:             # keep the other batches; these points stay NaN
+            errors.append(f"points {rows[0]}-{rows[-1]}: {type(e).__name__}: {e}")
+    for message in errors:
+        print(f"phaseDiagram_calc: MAGEMin raised an error for {message}")
+
+    if not batches:
+        raise RuntimeError("phaseDiagram_calc: every MAGEMin calculation raised an error (see above).")
+    n_threads = _julia_thread_count()
+    rows_done = np.concatenate(rows_done)
+    raw = _concat_MAGEMin_raw(batches)
+    status = raw['Conditions'].pop('status').to_numpy() if 'status' in raw['Conditions'] else np.zeros(len(rows_done))
+    table = stich(merge_sequential_phases(raw), Model=Model)['All']
+
+    # Map the results back to the grid by position; then compare the returned T and P with the
+    # requested ones, so a row that does not belong to its grid point counts as failed.
+    labels = table.index.to_numpy()
+    table.index = rows_done[labels]
+    status = status[labels]
+    wrong_PT = ~(np.isclose(table['T_C'].to_numpy(dtype=float), T_flat[table.index], atol=0.01)
+                 & np.isclose(table['P_bar'].to_numpy(dtype=float), P_flat[table.index], atol=0.01))
+    failed = (status > 0) | wrong_PT
+    table.loc[failed, [c for c in table.columns if c not in ('T_C', 'P_bar')]] = np.nan
+
+    Combined = table.reindex(np.arange(n))
+    Combined['T_C'] = T_flat
+    Combined['P_bar'] = P_flat
+    Combined = Combined.sort_values(['T_C', 'P_bar']).reset_index(drop=True)
+
+    n_missing = n - len(table)
+    print(f"phaseDiagram_calc: {n - n_missing - int(failed.sum())}/{n} grid points solved with MAGEMin "
+          f"({Model}) on {n_threads} Julia thread(s); {int((status > 0).sum())} did not converge, "
+          f"{n_missing + int(wrong_PT.sum())} missing or mismatched (kept as NaN).")
+
+    if refine is not None:
+        for _ in range(refine):
+            Combined = phaseDiagram_refine(Data=Combined, Model=Model, bulk=bulk, cores=cores,
+                                           Fe3Fet_Liq=Fe3Fet_init, H2O_Liq=H2O_init, CO2_Liq=CO2_init,
+                                           fO2_buffer={"qfm": "FMQ", "nno": "NNO"}.get(fO2_buffer, fO2_buffer),
+                                           fO2_offset=fO2_offset)
+    return Combined
+
+
 def phaseDiagram_calc(cores=None, Model=None, bulk=None, T_C=None, P_bar=None,
                       T_min_C=None, T_max_C=None, T_num=None,
                       P_min_bar=None, P_max_bar=None, P_num=None,
@@ -790,12 +927,20 @@ def phaseDiagram_calc(cores=None, Model=None, bulk=None, T_C=None, P_bar=None,
     - `recheck` (optional, slower): points whose assemblage differs from a grid neighbour's are
       solved again with a fresh engine each, and the answer with the lower Gibbs energy is kept.
 
-    MAGEMin and nGibbs models are passed to phaseDiagram_calc_v1 unchanged.
+    MAGEMin models (Green2025, Weller2024): every grid point is solved independently with
+    MAGEMinCalc.equilibrate in the main Julia session, in batches of 1000 points spread over
+    Julia's threads; activate_petthermotools_env() is not needed. Points MAGEMin reports as not
+    converged, and points that are missing from its output or come back at a different T or P,
+    are kept with NaN values.
+
+    nGibbs models are passed to phaseDiagram_calc_v1 unchanged.
 
     Parameters
     ----------
     cores : int, optional
         The number of CPU cores for parallel processing. Defaults to all available cores.
+        Not used for MAGEMin models, which use Julia's threads (set when Julia starts; see
+        PYTHON_JULIACALL_THREADS).
     Model : str, optional, default "MELTSv1.0.2"
         The thermodynamic model (e.g., "MELTSv1.0.2", "pMELTS", "Green2025").
     bulk : dict or pandas.Series
@@ -816,8 +961,8 @@ def phaseDiagram_calc(cores=None, Model=None, bulk=None, T_C=None, P_bar=None,
     fO2_offset : float or array-like, optional
         Offset from the fO2 buffer (log units): one value, or (MELTS) one per grid point.
     i_max : int, optional, default 15
-        MAGEMin and nGibbs models only: the maximum number of rounds re-attempting missing
-        points. Not used for MELTS models (see `retry`).
+        nGibbs models only: the maximum number of rounds re-attempting missing points. Not
+        used for MELTS models (see `retry`) or MAGEMin models.
     grid : bool, optional, default True
         If True, a full 2D T-P meshgrid is created. If False, T_C and P_bar must be 1D arrays
         of the same length.
@@ -855,14 +1000,28 @@ def phaseDiagram_calc(cores=None, Model=None, bulk=None, T_C=None, P_bar=None,
     Returns
     -------
     pandas.DataFrame
-        One row per grid point, sorted by T_C then P_bar. For MELTS models, points that never
-        converged are kept with NaN properties (phaseDiagram_refine needs every grid point
-        present).
+        One row per grid point, sorted by T_C then P_bar. For MELTS and MAGEMin models, points
+        that never converged are kept with NaN properties (phaseDiagram_refine needs every grid
+        point present).
     """
     if Model is None:
         Model = "MELTSv1.0.2"
 
-    if Model not in _MODEL_CODES:          # MAGEMin and nGibbs models (nGibbs names contain "MELTS")
+    if Model not in _MODEL_CODES and not Model.startswith('n'):        # MAGEMin models
+        if H2O_Liq is not None and H2O_init is None:
+            H2O_init = H2O_Liq
+        if CO2_Liq is not None and CO2_init is None:
+            CO2_init = CO2_Liq
+        if Fe3Fet_Liq is not None and Fe3Fet_init is None:
+            Fe3Fet_init = Fe3Fet_Liq
+        return _phaseDiagram_calc_MAGEMin(Model=Model, bulk=bulk, T_C=T_C, P_bar=P_bar,
+                                          T_min_C=T_min_C, T_max_C=T_max_C, T_num=T_num,
+                                          P_min_bar=P_min_bar, P_max_bar=P_max_bar, P_num=P_num,
+                                          Fe3Fet_init=Fe3Fet_init, H2O_init=H2O_init, CO2_init=CO2_init,
+                                          fO2_buffer=fO2_buffer, fO2_offset=fO2_offset, grid=grid,
+                                          refine=refine, Suppress=Suppress, cores=cores)
+
+    if Model not in _MODEL_CODES:          # nGibbs models (their names contain "MELTS")
         return phaseDiagram_calc_v1(cores=cores, Model=Model, bulk=bulk, T_C=T_C, P_bar=P_bar,
                                     T_min_C=T_min_C, T_max_C=T_max_C, T_num=T_num,
                                     P_min_bar=P_min_bar, P_max_bar=P_max_bar, P_num=P_num,
@@ -1295,7 +1454,7 @@ def phaseDiagram_refine(Data=None, Model=None, bulk=None, Fe3Fet_Liq=None, H2O_L
     fO2_offset : float, optional
         Offset from the fO2 buffer (log units).
     i_max : int, optional, default 15
-        Passed to phaseDiagram_calc (MAGEMin and nGibbs models only).
+        Passed to phaseDiagram_calc (nGibbs models only).
     cores : int, optional
         The number of CPU cores for parallel processing.
     quiet_engine : bool, default True
@@ -1443,7 +1602,7 @@ def animate_phaseDiagram(base_kwargs, frame_kwargs, P_units="bar", T_units="C",
 
     priority_order = [
         'Liq', 'Ol', 'Opx', 'Cpx', 'Grt', 'Sp', 'Kspar', 'Qtz', 'Rhm', 'Apa',
-        'Ol2', 'Plag', 'Cpx2', 'Plag2', 'Sp2', 'Kspar2', 'Grt2', 'Rhm2', 'Qtz2',
+        'Ol2', 'Plag', 'Cpx2', 'Cpx3', 'Plag2', 'Sp2', 'Kspar2', 'Grt2', 'Rhm2', 'Qtz2',
         'Opx2', 'Apa2', 'Fl', 'Liq2', 'Liq3', 'Liq4', 'Fsp', 'Fsp2'
     ]
 

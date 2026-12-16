@@ -145,6 +145,7 @@ Names = {'liquid1': '_Liq',
         'olivine2': '_Ol2',
         'plagioclase1': '_Plag',
         'clinopyroxene2': '_Cpx2',
+        'clinopyroxene3': '_Cpx3',
         'plagioclase2': '_Plag2',
         'spinel2': '_Sp2',
         'alkali-feldspar2': '_Kspar2',
@@ -169,6 +170,7 @@ Names_MM = {'liq1': '_Liq',
             'fsp1': '_Fsp',
             'ol2': '_Ol2',
             'cpx2': '_Cpx2',
+            'cpx3': '_Cpx3',
             'opx2': '_Opx2',
             'g2': '_Grt2',
             'fsp2': '_Fsp2',
@@ -191,6 +193,7 @@ Names_MM_replace = {'liq1': 'liquid1',
             'fsp1': 'feldspar1',
             'ol2': 'olivine1',
             'cpx2': 'clinopyroxene2',
+            'cpx3': 'clinopyroxene3',
             'opx2': 'orthopyroxene2',
             'g2': 'garnet2',
             'fsp2': 'feldspar2',
@@ -602,6 +605,94 @@ def merge_sequential_phases(output_dict):
 
     return new_dict
 
+# Oxides used to judge how similar two clinopyroxenes are (those missing from a model are skipped)
+_CPX_COMPARE_OXIDES = ['SiO2', 'TiO2', 'Al2O3', 'Cr2O3', 'FeOt', 'MnO', 'MgO', 'CaO', 'Na2O', 'K2O']
+
+def order_clinopyroxenes(Results, prefix="clinopyroxene"):
+    """
+    Relabels the clinopyroxenes in one result dictionary so the labels mean the same for
+    every model (MELTS or MAGEMin) and every row:
+
+    - a clinopyroxene on its own is always clinopyroxene1;
+    - when two coexist, the higher-CaO one (augite) is clinopyroxene1 and the lower-CaO one
+      (e.g. pigeonite) is clinopyroxene2;
+    - when three or more coexist, the two most similar in composition to the latest
+      clinopyroxene1 and clinopyroxene2 (from earlier rows) keep those labels, higher CaO
+      first, and the less similar ones become clinopyroxene3, 4, ... If there is no earlier
+      row to compare with, the highest-CaO one is clinopyroxene1 and the lowest-CaO one
+      clinopyroxene2.
+
+    Each row is only reordered between the existing clinopyroxene tables (composition and
+    '_prop' together), so no values are created or lost. A table left with no
+    clinopyroxene in any row is removed.
+
+    Parameters:
+    ----------
+    Results : dict
+        Results of one calculation with long phase names ('clinopyroxene1',
+        'clinopyroxene1_prop', ...), as in `stich_work` before the column suffixes are added.
+        The '_prop' tables must have a 'mass_g' column.
+    prefix : str
+        Phase name to reorder.
+
+    Returns:
+    ----------
+    Results : dict
+        The same dictionary, with the clinopyroxene tables reordered.
+    """
+    names = sorted((k for k in Results if re.fullmatch(rf"{prefix}\d+", k)),
+                   key=lambda k: int(k[len(prefix):]))
+    if len(names) < 2:
+        return Results
+
+    present_all = np.column_stack([Results[f"{n}_prop"]['mass_g'].fillna(0.0).to_numpy(dtype=float) > 0
+                                   for n in names])
+    oxides = [c for c in _CPX_COMPARE_OXIDES if all(c in Results[n].columns for n in names)]
+    comp = np.stack([Results[n][oxides].fillna(0.0).to_numpy(dtype=float) for n in names])
+    i_cao = oxides.index('CaO')
+
+    n_rows = present_all.shape[0]
+    perm = np.tile(np.arange(len(names)), (n_rows, 1))   # perm[row, slot] = table the row comes from
+    ref = [None, None]                                   # latest clinopyroxene1 / 2 compositions
+    for r in range(n_rows):
+        present = np.flatnonzero(present_all[r])
+        if len(present) == 0:
+            continue
+        by_cao = present[np.argsort(-comp[present, r, i_cao], kind="stable")]
+        if len(present) <= 2:
+            order = list(by_cao)
+        else:
+            if ref[0] is not None and ref[1] is not None:
+                pairs = [(a, b) for a in present for b in present if a != b]
+                a, b = min(pairs, key=lambda p: np.linalg.norm(comp[p[0], r] - ref[0])
+                                                + np.linalg.norm(comp[p[1], r] - ref[1]))
+                if comp[a, r, i_cao] < comp[b, r, i_cao]:
+                    a, b = b, a
+            else:
+                a, b = by_cao[0], by_cao[-1]
+            order = [a, b] + [p for p in by_cao if p not in (a, b)]
+        perm[r] = order + [p for p in range(len(names)) if p not in order]
+        ref[0] = comp[order[0], r]
+        if len(order) > 1:
+            ref[1] = comp[order[1], r]
+
+    if (perm == np.arange(len(names))).all():
+        return Results
+
+    rows = np.arange(n_rows)[None, :]
+    for kind in ("", "_prop"):
+        columns = list(dict.fromkeys(c for n in names for c in Results[n + kind].columns))
+        tables = [Results[n + kind].reindex(columns=columns) for n in names]
+        values = np.stack([t.to_numpy() for t in tables])[perm.T, rows]
+        for s, n in enumerate(names):
+            Results[n + kind] = pd.DataFrame(values[s], index=tables[s].index,
+                                             columns=columns).infer_objects()
+
+    for s, n in enumerate(names):
+        if s > 0 and not present_all[rows[0], perm[:, s]].any():
+            del Results[n], Results[n + "_prop"]
+    return Results
+
 def estimate_t(comp=None, P_bar=None):
     # Use eq22 from Putirka 2008 to estimate the liquidus temperate of a melt - provides a starting point for the liquidus search routine
     if isinstance(comp, dict):
@@ -775,6 +866,11 @@ def rename_keys_with_prefix(d, mapping):
         new_dict[new_key] = v
     return new_dict
 
+# Julia package versions this release of PetThermoTools is tested with: checked when MAGEMinCalc
+# is loaded, and installed by install_MAGEMinCalc() / update_MAGEMinCalc()
+_MAGEMINCALC_VERSION = "0.7.0"
+_MAGEMIN_C_VERSION = "2.4.6"
+
 _JULIA_INITIALIZED = False
 _JULIA_MAIN_READY = False
 _JULIA_WORKERS_READY = False
@@ -817,8 +913,10 @@ def _ensure_julia_main_ready():
             using Pkg
             Pkg.activate("{jl_env_path}")
             using MAGEMinCalc
-            if pkgversion(MAGEMinCalc) != v"0.6.4"
-                error("Incorrect version! Expected v0.6.4. Please run ptt.update_MAGEMinCalc()")
+            if pkgversion(MAGEMinCalc) != v"{_MAGEMINCALC_VERSION}" || pkgversion(MAGEMinCalc.MAGEMin_C) != v"{_MAGEMIN_C_VERSION}"
+                error("Incorrect version! Expected MAGEMinCalc v{_MAGEMINCALC_VERSION} with MAGEMin_C v{_MAGEMIN_C_VERSION}, " *
+                      "found MAGEMinCalc v$(pkgversion(MAGEMinCalc)) with MAGEMin_C v$(pkgversion(MAGEMinCalc.MAGEMin_C)). " *
+                      "Please run ptt.update_MAGEMinCalc()")
             end
         """)
 
@@ -880,11 +978,12 @@ def activate_petthermotools_env():
     Public API: Smart Activator. Boots the main Julia session AND the
     Distributed worker pool (for multi_path_julia/barometry-style calls).
 
-    No longer required before equilibrate/equilibrate_multi or a MAGEMin
-    findLiq_multi call -- both self-initialise the lightweight main-session
-    path on first use (see _ensure_julia_main_ready's docstring). Still
-    useful/necessary before path()/crystallisation/barometry-style calls
-    that use the Distributed pool this also boots.
+    No longer required before equilibrate/equilibrate_multi, a MAGEMin
+    findLiq_multi call or a MAGEMin phaseDiagram_calc -- these self-initialise
+    the lightweight main-session path on first use (see
+    _ensure_julia_main_ready's docstring). Still useful/necessary before
+    path()/crystallisation/barometry-style calls that use the Distributed pool
+    this also boots.
 
     Pre-loads Mac/Linux. Defers Windows to protect MELTS multiprocessing.
 
@@ -1720,11 +1819,13 @@ def stich_work(Results = None, Order = None, Model = "MELTS", Frac_fluid = None,
 
     Results = rename_keys_with_prefix(Results, Names_MM_replace)
 
-    if "MELTS" not in Model:
-        SN = []
-        for R in Results:
-            if '_prop' not in R and R != 'Conditions' and R != "sys":
-                SN += [R]
+    # Same clinopyroxene labels for every model: augite = clinopyroxene1, pigeonite = 2
+    Results = order_clinopyroxenes(Results)
+
+    SN = []
+    for R in Results:
+        if '_prop' not in R and R != 'Conditions' and R != "sys":
+            SN += [R]
 
     Results_Mass = pd.DataFrame(data = np.zeros((len(Results['Conditions']['T_C']), len(SN))), columns = SN)
     Results_Volume = Results_Mass.copy()
